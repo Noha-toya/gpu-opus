@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda-opus"
+version = "0.2.0"
+description = "GPU-accelerated OGG/Opus audio decoder, resampler (48k/44.1k/24k/16k), and parallel encoder on NVIDIA CUDA for PyTorch"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.22",
+    "torch>=2.0",
+]
+keywords = [
+    "opus",
+    "gpu",
+    "cuda",
+    "pytorch",
+    "audio",
+    "decoder",
+    "encoder",
+    "resampler",
+    "codec",
+    "tts",
+    "asr",
+]
+classifiers = [
+    "License :: OSI Approved :: BSD License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Topic :: Multimedia :: Sound/Audio :: Conversion",
+]
+
+[tool.setuptools]
+py-modules = ["cuda_opus"]

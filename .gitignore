@@ -1,0 +1,22 @@
+# Build outputs and generated device code
+out/
+build_gen/
+
+# Compiler & linker intermediates
+*.obj
+*.o
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.dll
+*.so
+*.dylib
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
