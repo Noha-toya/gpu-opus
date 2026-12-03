@@ -1,4 +1,4 @@
-# cuda-opus — PyTorch 向け GPU OGG/Opus 高速デコーダ・エンコーダ（CUDA）
+# gpu-opus — PyTorch 向け GPU OGG/Opus 高速デコーダ・エンコーダ（CUDA）
 
 **NVIDIA GPU（CUDA）上で動く PyTorch 向け単精度浮動小数点 OGG/Opus 一括音声デコーダ・融合カイザー窓リサンプラ（`48k` / `44.1k` / `24k` / `16k`）・並列 CELT エンコーダ（Windows / Linux 対応）**
 
@@ -14,7 +14,7 @@
 
 動画（`NVDEC` / `NVENC`）や画像（`nvJPEG`）と異なり、NVIDIA GPU には Opus 音声専用のハードウェア回路が存在しないため、一般的なデータローダ（`NVIDIA DALI`・`TorchCodec`・`torchaudio`・`FFmpeg`）でも `.opus` 音声の復号自体は **CPU** で行われます。そのため、音声合成（TTS）・音声認識（ASR）・自己教師あり学習（SSL）・大規模音声データセットの前処理において、大量の `.opus` ファイルを扱うと CPU 全コアが埋まり、学習や他処理の足を引っ張ることがよくあります。
 
-`cuda-opus` は、[Kaption-AI/cuopus](https://github.com/Kaption-AI/cuopus) の 1秒チェーン並列設計と公式 [Xiph.Org `libopus 1.5.2`](https://opus-codec.org/) を土台に、固定小数点・モノラル・16 kHz 専用だった仕組みを **GPU（CUDA）上の全段 IEEE-754 単精度浮動小数点（`!FIXED_POINT`）・ステレオ/モノラル対応パイプライン** へ拡張し、CPU コアをほとんど使わずに PyTorch の GPU Tensor へ直接波形を展開・一括 Opus 化するライブラリです。
+`gpu-opus` は、[Kaption-AI/cuopus](https://github.com/Kaption-AI/cuopus) の 1秒チェーン並列設計と公式 [Xiph.Org `libopus 1.5.2`](https://opus-codec.org/) を土台に、固定小数点・モノラル・16 kHz 専用だった仕組みを **GPU（CUDA）上の全段 IEEE-754 単精度浮動小数点（`!FIXED_POINT`）・ステレオ/モノラル対応パイプライン** へ拡張し、CPU コアをほとんど使わずに PyTorch の GPU Tensor へ直接波形を展開・一括 Opus 化するライブラリです。
 
 ### 4つの柱
 
@@ -40,7 +40,7 @@
 
 ## 既存ツールとの比較
 
-| 項目 | 本家 `Kaption-AI/cuopus` | CPU `soundfile` / `DALI` / `TorchCodec` | `cuda-opus`（本リポジトリ） |
+| 項目 | 本家 `Kaption-AI/cuopus` | CPU `soundfile` / `DALI` / `TorchCodec` | `gpu-opus`（本リポジトリ） |
 |---|---|---|---|
 | 実行デバイス | NVIDIA GPU (CUDA) | CPU（`libsndfile` / `FFmpeg`） | **NVIDIA GPU (CUDA)** |
 | 演算経路 | 固定小数点 `FIXED_POINT` (`int16`) | 浮動小数点 (`!FIXED_POINT`) | **浮動小数点 (`!FIXED_POINT`)** |
@@ -60,7 +60,7 @@
 
 > ※ Windows 11 環境・**電力制限をかけた NVIDIA GeForce RTX 4070 Ti SUPER（計測中の平均消費電力 約 96 W）** かつ CPU 側が別ジョブで約 95% 稼働している実運用状態で測った参考値です（全曲走査のみ RTX 3090）。最大電力設定時の上限値を示すものではありません。
 
-| 処理内容 | CPU 比較対象 | `cuda-opus` (GPU) | 比較・備考 |
+| 処理内容 | CPU 比較対象 | `gpu-opus` (GPU) | 比較・備考 |
 |---|---|---|---|
 | **17.0分 ステレオ曲**（256k）→ `48 kHz` `f32` 復号 | `2,323 ms`（`soundfile` 1糸） | **`260 ms`**（CPU 約0.4コア） | **約 8.9倍高速**・VRAM 直接出力 |
 | **17.0分 ステレオ曲**（256k）→ `24 kHz` `f32` 復号 | `2,323 ms`＋リサンプル | **`257 ms`**（CPU 約0.4コア） | **約 9.0倍以上高速**（融合 1/2 FIR 込み） |
@@ -115,14 +115,14 @@ pip install -e .
 python3 tests/self_test.py
 ```
 
-（※ `pip install -e .` を実行すると別フォルダのスクリプトからも `import cuda_opus` できます。リポジトリ直下で使うだけなら省略しても構いません。ビルドに必要な未改変の公式 `libopus 1.5.2` ソース一式は `vendor/opus-1.5.2/` に同梱済みです。）
+（※ `pip install -e .` を実行すると別フォルダのスクリプトからも `import gpu_opus` できます。リポジトリ直下で使うだけなら省略しても構いません。ビルドに必要な未改変の公式 `libopus 1.5.2` ソース一式は `vendor/opus-1.5.2/` に同梱済みです。）
 
 ---
 
 ## 使い方（Python API）
 
 ```python
-import cuda_opus as co
+import gpu_opus as co
 
 # 1. OGG/Opus ファイルパスまたはバイト列のリストを GPU Tensor へ一括復号
 tensors, metas = co.decode_opus(
@@ -181,3 +181,5 @@ co.release_enc_workspaces()
 
 - **Opus Audio Codec (`libopus 1.5.2`)**: Copyright (c) 2001–2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon (`vendor/opus-1.5.2/COPYING`, BSD 3-Clause).
 - **Original GPU Decoder Architecture (`cuopus`)**: Copyright (c) 2026 Kaption AI ([Kaption-AI/cuopus](https://github.com/Kaption-AI/cuopus), BSD 3-Clause).
+
+*NVIDIA および CUDA は NVIDIA Corporation の登録商標です。Windows は Microsoft Corporation の登録商標、PyTorch は Linux Foundation の商標です。本プロジェクトは独立したオープンソースであり、各社・団体の公式・公認ソフトウェアではありません。*

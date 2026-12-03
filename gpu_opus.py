@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""cuda_opus.py — Cross-platform (Windows/Linux) PyTorch GPU / CUDA library for
+"""gpu_opus.py — Cross-platform (Windows/Linux) PyTorch GPU / CUDA library for
 floating-point OGG/Opus batch audio decoding, fused Kaiser FIR resampling, and parallel CELT encoding.
 
 Features:
@@ -46,14 +46,14 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _IS_WIN = (os.name == "nt")
 
 
-class CudaOpusError(RuntimeError):
+class GpuOpusError(RuntimeError):
     def __init__(self, rc, msg):
-        super().__init__(f"cuda_opus[rc={rc}]: {msg}")
+        super().__init__(f"gpu_opus[rc={rc}]: {msg}")
         self.rc = rc
 
 
 # Backward-compatible alias
-CuopusError = CudaOpusError
+CuopusError = GpuOpusError
 
 _lib = None
 _enc_lib = None

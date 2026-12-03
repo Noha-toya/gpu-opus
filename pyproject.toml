@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cuda-opus"
+name = "gpu-opus"
 version = "0.2.0"
-description = "GPU-accelerated OGG/Opus audio decoder, resampler (48k/44.1k/24k/16k), and parallel encoder on NVIDIA CUDA for PyTorch"
+description = "GPU-accelerated OGG/Opus audio decoder, resampler (48k/44.1k/24k/16k), and parallel encoder for NVIDIA CUDA and PyTorch"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
@@ -36,4 +36,4 @@ classifiers = [
 ]
 
 [tool.setuptools]
-py-modules = ["cuda_opus"]
+py-modules = ["gpu_opus"]

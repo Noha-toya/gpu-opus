@@ -1,4 +1,4 @@
-# cuda-opus — GPU OGG/Opus Audio Decoder & Encoder for PyTorch (CUDA)
+# gpu-opus — GPU OGG/Opus Audio Decoder & Encoder for PyTorch (CUDA)
 
 **GPU-accelerated floating-point OGG/Opus batch audio decoder, fused Kaiser FIR resampler (`48k` / `44.1k` / `24k` / `16k`), and parallel CELT encoder on NVIDIA CUDA for PyTorch (Windows & Linux)**
 
@@ -10,11 +10,11 @@
 
 ---
 
-## Why `cuda-opus`? (GPU Opus Decoding & Encoding)
+## Why `gpu-opus`? (GPU Opus Decoding & Encoding)
 
 Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedicated hardware circuit for Opus audio, so standard data loaders (`NVIDIA DALI`, `TorchCodec`, `torchaudio`, `FFmpeg`) decode `.opus` files on the **CPU**. In large-scale speech, music, and audio ML pipelines (TTS, ASR, SSL, dataset preprocessing), decoding or encoding thousands of `.opus` files on CPU often saturates every CPU core while GPUs sit waiting—or steals CPU threads from concurrent training jobs.
 
-`cuda-opus` extends the 1-second parallel chain architecture of [Kaption-AI/cuopus](https://github.com/Kaption-AI/cuopus) and official [Xiph.Org `libopus 1.5.2`](https://opus-codec.org/) from a fixed-point mono 16 kHz speech decoder into a **full IEEE-754 single-precision (`!FIXED_POINT`) stereo/mono GPU audio pipeline** in CUDA that writes and reads PyTorch GPU tensors directly on the caller's stream:
+`gpu-opus` extends the 1-second parallel chain architecture of [Kaption-AI/cuopus](https://github.com/Kaption-AI/cuopus) and official [Xiph.Org `libopus 1.5.2`](https://opus-codec.org/) from a fixed-point mono 16 kHz speech decoder into a **full IEEE-754 single-precision (`!FIXED_POINT`) stereo/mono GPU audio pipeline** in CUDA that writes and reads PyTorch GPU tensors directly on the caller's stream:
 
 - **CPU `soundfile`-grade `float32` accuracy (~3 ULP)**:
   - Uses official `libopus 1.5.2` `!FIXED_POINT` (`opus_decode_float`) on the GPU across **SILK, Hybrid, and CELT** at all bitrates, **1ch (mono) and 2ch (stereo)**.
@@ -37,7 +37,7 @@ Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedic
 
 ## Feature Comparison
 
-| Feature | Upstream `Kaption-AI/cuopus` | CPU `soundfile` / `DALI` / `TorchCodec` | `cuda-opus` (this repo) |
+| Feature | Upstream `Kaption-AI/cuopus` | CPU `soundfile` / `DALI` / `TorchCodec` | `gpu-opus` (this repo) |
 |---|---|---|---|
 | Execution device | NVIDIA GPU (CUDA) | CPU (`libsndfile` / `FFmpeg`) | **NVIDIA GPU (CUDA)** |
 | Arithmetic path | `FIXED_POINT` (`int16`) | Floating-point (`!FIXED_POINT`) | **Floating-point (`!FIXED_POINT`)** |
@@ -57,7 +57,7 @@ Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedic
 
 > *Reference measurements on Windows 11 with a **power-limited** NVIDIA GeForce RTX 4070 Ti SUPER (~96 W average draw during benchmark) while host CPU cores were ~95% utilized by background workloads (and RTX 3090 on corpus scan). Numbers are provided as order-of-magnitude guidance rather than peak-TDP limits.*
 
-| Workload | CPU Baseline | `cuda-opus` (GPU) | Speedup / Notes |
+| Workload | CPU Baseline | `gpu-opus` (GPU) | Speedup / Notes |
 |---|---|---|---|
 | **17.0 min stereo** (256 kbps) -> `48 kHz` `f32` | `2,323 ms` (`soundfile` 1T) | **`260 ms`** (~0.4 CPU core) | **8.9x faster**, direct to VRAM |
 | **17.0 min stereo** (256 kbps) -> `24 kHz` `f32` | `2,323 ms` + resample | **`257 ms`** (~0.4 CPU core) | **9.0x+ faster** (fused 1/2 Kaiser FIR) |
@@ -71,17 +71,17 @@ Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedic
 
 ## When to Use GPU vs CPU / SSD Cache (Scope & Limitations)
 
-Opus packets are sequentially range-coded every 20 ms. `cuda-opus` achieves GPU parallelism by splitting audio into **1-second independent chains** (each warmed up by a short preroll so decoder/encoder states converge) and running hundreds to thousands of chains concurrently across CUDA threads:
+Opus packets are sequentially range-coded every 20 ms. `gpu-opus` achieves GPU parallelism by splitting audio into **1-second independent chains** (each warmed up by a short preroll so decoder/encoder states converge) and running hundreds to thousands of chains concurrently across CUDA threads:
 
 1. **Batch multiple short files together**:
    - Decoding **1 short clip (`< 10 s`) alone** only launches a handful of chains and takes ~50–140 ms (slower than CPU `soundfile`'s ~15 ms). Always pass a batch (e.g., 32–512 files/buffers) in a single `decode_opus(items)` call.
 2. **Multi-epoch deep learning training**:
-   - If a training loop reads the exact same dataset for many epochs and fast NVMe SSD space is available, pre-decoding once to uncompressed shards/memmap avoids repeated codec decoding altogether. `cuda-opus` is ideal for **creating** those shards on GPU, **1-pass corpus scanning/filtering**, **GPU-accelerated Opus dataset archiving**, or **on-the-fly streaming** when CPU cores are saturated or disk space requires keeping `.opus`.
+   - If a training loop reads the exact same dataset for many epochs and fast NVMe SSD space is available, pre-decoding once to uncompressed shards/memmap avoids repeated codec decoding altogether. `gpu-opus` is ideal for **creating** those shards on GPU, **1-pass corpus scanning/filtering**, **GPU-accelerated Opus dataset archiving**, or **on-the-fly streaming** when CPU cores are saturated or disk space requires keeping `.opus`.
 3. **GPU Encoder (`encode_opus_gpu`) scope**:
    - Targets **`>= 64 kbps` (recommended `96–256 kbps`) CELT Fullband** (1ch/2ch, 20 ms frames). Because it bypasses `OpusEncoder`'s sequential CPU lookahead tonality pre-analysis (`tonality_analysis`), 256 kbps voiced speech SNR is ~`0.9 dB` lower than full CPU `libopus` (`26.9 dB` vs `27.8 dB`, high-band spectral diff `< 0.16 dB`).
    - Passing `< 64000` bps to `encode_opus_gpu` raises a `ValueError` by default; use `encode_opus(..., backend="auto")` (or `full_cpu_encode_f32_to_ogg`) to automatically encode low-bitrate speech with official SILK/Hybrid.
 4. **`DataLoader` multiprocessing caution**:
-   - Loading the GPU decoder (`cuopus_decode`) sets `cudaLimitStackSize = 4,432 B/thread` (`330 MiB` one-time CUDA stack pool on RTX 4070 Ti SUPER [66 SMs], `410 MiB` on RTX 3090 [82 SMs]). Do **not** initialize `cuda_opus` inside multiple `DataLoader(num_workers > 0)` worker processes; call it from a single parent/producer process.
+   - Loading the GPU decoder (`cuopus_decode`) sets `cudaLimitStackSize = 4,432 B/thread` (`330 MiB` one-time CUDA stack pool on RTX 4070 Ti SUPER [66 SMs], `410 MiB` on RTX 3090 [82 SMs]). Do **not** initialize `gpu_opus` inside multiple `DataLoader(num_workers > 0)` worker processes; call it from a single parent/producer process.
 
 ---
 
@@ -112,14 +112,14 @@ pip install -e .
 python3 tests/self_test.py
 ```
 
-*(Running `pip install -e .` is optional; you can also `import cuda_opus` directly from the repository directory. Minimal unmodified `Xiph.Org libopus 1.5.2` sources are vendored in `vendor/opus-1.5.2/`.)*
+*(Running `pip install -e .` is optional; you can also `import gpu_opus` directly from the repository directory. Minimal unmodified `Xiph.Org libopus 1.5.2` sources are vendored in `vendor/opus-1.5.2/`.)*
 
 ---
 
 ## Quickstart (Python API)
 
 ```python
-import cuda_opus as co
+import gpu_opus as co
 
 # 1. Batch-decode OGG/Opus paths or byte buffers on GPU directly into PyTorch CUDA tensors
 tensors, metas = co.decode_opus(
@@ -178,3 +178,5 @@ Released under the **BSD 3-Clause License** ([LICENSE](LICENSE)).
 
 - **Opus Audio Codec (`libopus 1.5.2`)**: Copyright (c) 2001–2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon (`vendor/opus-1.5.2/COPYING`, BSD 3-Clause).
 - **Original GPU Decoder Architecture (`cuopus`)**: Copyright (c) 2026 Kaption AI ([Kaption-AI/cuopus](https://github.com/Kaption-AI/cuopus), BSD 3-Clause).
+
+*NVIDIA and CUDA are registered trademarks of NVIDIA Corporation. Windows is a registered trademark of Microsoft Corporation. PyTorch is a trademark of the Linux Foundation. This is an independent project and is not affiliated with or endorsed by NVIDIA, Microsoft, or the Linux Foundation.*

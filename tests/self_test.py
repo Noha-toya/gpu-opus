@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Self-contained synthetic test suite for cuda-opus.
+"""Self-contained synthetic test suite for gpu-opus.
 
 Requires zero external audio files: all test signals and malformed/transcoded
 OGG containers are synthesized in memory.
@@ -20,7 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import cuda_opus as cf
+import gpu_opus as cf
 
 
 def _build_ogg_crc_table():
@@ -126,7 +126,7 @@ def main():
 
     n_gpus = torch.cuda.device_count()
     dev_name = torch.cuda.get_device_name(0)
-    print(f"[cuda-opus self_test] GPU 0: {dev_name} (visible GPUs: {n_gpus})")
+    print(f"[gpu-opus self_test] GPU 0: {dev_name} (visible GPUs: {n_gpus})")
 
     cf.warmup()
     cf.enc_warmup()

@@ -1,6 +1,6 @@
-cuda-opus — GPU-accelerated OGG/Opus audio decoder, resampler, and parallel encoder in CUDA.
+gpu-opus — GPU-accelerated OGG/Opus audio decoder, resampler, and parallel encoder for NVIDIA CUDA.
 
-Copyright (c) 2026 cuda-opus contributors.
+Copyright (c) 2026 gpu-opus contributors.
 Derived from cuopus (Copyright (c) 2026 the cuopus contributors, Kaption AI)
 and the Opus reference implementation libopus 1.5.2.
 
@@ -13,7 +13,7 @@ Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
                     CSIRO, Gregory Maxwell, Mark Borgerding,
                     Erik de Castro Lopo, Mozilla, Amazon
 Copyright 2026      the cuopus contributors (Kaption AI)
-Copyright 2026      cuda-opus contributors
+Copyright 2026      gpu-opus contributors
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions
