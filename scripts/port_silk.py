@@ -111,12 +111,21 @@ HOT_FNS = {
     "ec_read_byte", "ec_read_byte_from_end", "ec_dec_normalize",
     "ec_decode", "ec_decode_bin", "ec_dec_update", "ec_dec_bit_logp",
     "ec_dec_icdf", "ec_dec_icdf16", "ec_dec_bits", "ec_dec_uint",
+    # celt/entenc.c — range encoder, per-symbol (must be set before port_float emits entenc.c!)
+    "ec_write_byte", "ec_write_byte_at_end", "ec_enc_carry_out", "ec_enc_normalize",
+    "ec_encode", "ec_encode_bin", "ec_enc_bit_logp", "ec_enc_icdf", "ec_enc_icdf16",
+    "ec_enc_bits", "ec_enc_uint",
     # celt/entcode.c — tell/ilog helpers used by allocation + laplace
     "ec_tell_frac", "ec_ilog",
-    # celt/laplace.c — per-band energy decode
-    "ec_laplace_decode", "ec_laplace_get_freq1",
-    # celt/mathops.c + celt_lpc small leaves
+    # celt/laplace.c — per-band energy decode/encode
+    "ec_laplace_decode", "ec_laplace_encode", "ec_laplace_get_freq1",
+    # celt/mathops.c + celt_lpc + bands + vq + kiss_fft small hot leaves
     "celt_sqrt", "celt_rcp", "celt_cos_norm", "_celt_cos_pi_2",
+    "isqrt32", "celt_lcg_rand", "bitexact_cos", "bitexact_log2tan",
+    "exp_rotation1", "renormalise_vector", "haar1",
+    "stereo_split", "stereo_merge", "extract_collapse_mask", "normalise_residual",
+    "celt_fir5", "deemphasis_stereo_simple", "kf_bfly2", "kf_bfly4",
+    "decode_pulses", "encode_pulses",
     # silk small per-sample/per-coef leaves
     "silk_lin2log", "silk_log2lin", "silk_bwexpander", "silk_bwexpander_32",
 }
@@ -194,7 +203,7 @@ static unsigned quant_partition(struct band_ctx *ctx, celt_norm *X,
       int LM,
       opus_val16 gain, int fill)
 {
-   struct cuopus_qp_frame stk[CUOPUS_QP_MAX_DEPTH];
+   VARDECL(struct cuopus_qp_frame, stk);
    int sp;
    unsigned retcm = 0;
    int encode;
@@ -202,6 +211,8 @@ static unsigned quant_partition(struct band_ctx *ctx, celt_norm *X,
    int i;
    int spread;
    ec_ctx *ec;
+   SAVE_STACK;
+   ALLOC(stk, CUOPUS_QP_MAX_DEPTH, struct cuopus_qp_frame);
 
    encode = ctx->encode;
    m = ctx->m;
@@ -409,6 +420,7 @@ static unsigned quant_partition(struct band_ctx *ctx, celt_norm *X,
          sp--;
       }
    }
+   RESTORE_STACK;
    return retcm;
 }
 """
@@ -438,7 +450,23 @@ def bands_hoist_recursion(text):
             + "\n#else  /* cuopus phase 3: explicit-frame-stack version */\n"
             + QP_ITERATIVE
             + "#endif /* CUOPUS_QP_RECURSIVE */")
-    return text[:i0] + repl + text[end:]
+    out = text[:i0] + repl + text[end:]
+    # Move quant_all_bands's 1275-byte theta_rdo scratch buffer from hardware
+    # stack to per-thread arena (ALLOC_NONE when !theta_rdo, i.e. decoder).
+    old_bs = "               unsigned char bytes_save[1275];\n"
+    if old_bs in out:
+        out = out.replace(
+            "   VARDECL(celt_norm, norm_save2);\n",
+            "   VARDECL(celt_norm, norm_save2);\n   VARDECL(unsigned char, bytes_save);\n",
+            1,
+        )
+        out = out.replace(
+            "   ALLOC(norm_save2, resynth_alloc, celt_norm);\n",
+            "   ALLOC(norm_save2, resynth_alloc, celt_norm);\n   ALLOC(bytes_save, theta_rdo ? 1275 : ALLOC_NONE, unsigned char);\n",
+            1,
+        )
+        out = out.replace(old_bs, "", 1)
+    return out
 
 
 CELT_RESET_HELPER = r"""
@@ -534,7 +562,11 @@ def transform(text, fname):
             out.append(pfx + line)
             continue
         if EXTERN_RE.match(line):
-            out.append("extern CUOPUS_DEVDATA" + line[len("extern"):])
+            # In single-TU CUDA whole-program (-rdc=false) mode, all table .c
+            # definitions are included before use; omit redundant extern const
+            # forward declarations under CUOPUS_CUDA so cudafe doesn't emit
+            # duplicate static definitions.
+            out.append("#ifndef CUOPUS_CUDA\nextern CUOPUS_DEVDATA" + line[len("extern"):] + "\n#endif")
             continue
         if DATA_RE.match(line) and "(" not in line.split("=")[0].split("[")[0] \
            and ("=" in line or line.rstrip().endswith(";")):

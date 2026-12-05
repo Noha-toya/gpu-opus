@@ -38,8 +38,8 @@ MODE_F32_44K1 = 2
 MODE_F32_16K  = 3
 MODE_F32_24K  = 4
 
-DEFAULT_DEC_STRIDE = 16
-DEFAULT_ENC_STRIDE = 16
+DEFAULT_DEC_STRIDE = 0   # 0 = SM-aware adaptive auto-stride (32/16/8/4, 100% bit-exact)
+DEFAULT_ENC_STRIDE = 0   # 0 = SM-aware adaptive auto-stride (32/16/8)
 
 _ERRCAP = 512
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -389,9 +389,10 @@ def decode_batch(
     probe_rc_arr = (ctypes.c_int * n)()
     err = ctypes.create_string_buffer(_ERRCAP)
 
-    # Single-pass OGG demux + chain plan creation
+    # Single-pass OGG demux + chain plan creation (seg_s="auto" or <=0 selects 1-wave auto sizing)
+    seg_s_val = 0.0 if (isinstance(seg_s, str) and seg_s == "auto") else float(seg_s)
     plan = lib.cuopus_tts_plan_create(
-        ptrs, szs, s48, l48, n, int(mode), float(seg_s), float(preroll_ms),
+        ptrs, szs, s48, l48, n, int(mode), seg_s_val, float(preroll_ms),
         int(bool(strict_granule)), int(ignore),
         out_f, out_c, out_g, probe_rc_arr, err, _ERRCAP
     )
@@ -560,7 +561,7 @@ def gpu_encode_batch_f32(
     bitrates_bps=256000,
     complexity: int = 10,
     vbr: int = 1,
-    seg_frames: int = 50,
+    seg_frames: int = 0,
     preroll_frames: int = 6,
     stride: int = DEFAULT_ENC_STRIDE,
     max_batch: int = 2048,
@@ -648,7 +649,12 @@ def enc_workspace_bytes(dll_override: str = None) -> int:
     return int(_load_gpu_enc(dll_override=dll_override).cuopus_enc_workspace_bytes())
 
 
+_ENC_PIN_STAGE = None
+
+
 def release_enc_workspaces(dll_override: str = None):
+    global _ENC_PIN_STAGE
+    _ENC_PIN_STAGE = None
     if dll_override is not None:
         _load_gpu_enc(dll_override=dll_override).cuopus_enc_release()
     elif _enc_lib is not None:
@@ -910,7 +916,7 @@ def decode_opus(
     return (outs, metas) if return_meta else outs
 
 
-def _normalize_waveform_to_ct_gpu(w, layout: str, dev: torch.device) -> torch.Tensor:
+def _normalize_waveform_ct(w, layout: str) -> torch.Tensor:
     if isinstance(w, np.ndarray):
         t = torch.from_numpy(np.ascontiguousarray(w, dtype=np.float32))
     elif isinstance(w, torch.Tensor):
@@ -926,7 +932,51 @@ def _normalize_waveform_to_ct_gpu(w, layout: str, dev: torch.device) -> torch.Te
         raise ValueError(f"Expected 1D or 2D waveform, got shape {tuple(t.shape)}")
     if int(t.shape[0]) not in (1, 2):
         raise ValueError(f"Expected 1 or 2 channels (check `layout={layout!r}`), got channels={t.shape[0]} with shape {tuple(w.shape)}")
-    return t.to(device=dev, non_blocking=True).contiguous()
+    return t.contiguous()
+
+
+def _batch_to_gpu_ct(norm_list, dev: torch.device):
+    """Transfer a batch of normalized (C, T) waveforms to `dev` using a single pinned PCIe DMA."""
+    global _ENC_PIN_STAGE
+    need_elems = 0
+    any_cpu = False
+    for t in norm_list:
+        if not t.is_cuda or t.device != dev:
+            need_elems += int(t.numel())
+            any_cpu = True
+    if not any_cpu:
+        return norm_list
+    if need_elems == 0:
+        return [t.to(device=dev) for t in norm_list]
+
+    if _ENC_PIN_STAGE is None or int(_ENC_PIN_STAGE.numel()) < need_elems:
+        try:
+            _ENC_PIN_STAGE = torch.empty(need_elems, dtype=torch.float32, pin_memory=True)
+        except RuntimeError:
+            _ENC_PIN_STAGE = None
+
+    if _ENC_PIN_STAGE is not None:
+        h_pin = _ENC_PIN_STAGE[:need_elems]
+        off = 0
+        for t in norm_list:
+            if not t.is_cuda or t.device != dev:
+                tc = t.cpu() if t.is_cuda else t
+                nel = int(tc.numel())
+                h_pin[off:off + nel].copy_(tc.view(-1))
+                off += nel
+        d_flat = h_pin.to(device=dev, non_blocking=True)
+        out = []
+        off = 0
+        for t in norm_list:
+            if t.is_cuda and t.device == dev:
+                out.append(t)
+            else:
+                nel = int(t.numel())
+                out.append(d_flat[off:off + nel].view(t.shape))
+                off += nel
+        return out
+
+    return [t.to(device=dev, non_blocking=True).contiguous() for t in norm_list]
 
 
 def encode_opus_gpu(
@@ -936,7 +986,7 @@ def encode_opus_gpu(
     layout: str = "CT",
     complexity: int = 10,
     vbr: int = 1,
-    seg_frames: int = 50,
+    seg_frames: int = 0,
     preroll_frames: int = 6,
     stride: int = DEFAULT_ENC_STRIDE,
     max_batch: int = 2048,
@@ -974,16 +1024,25 @@ def encode_opus_gpu(
     else:
         dev = torch.device("cuda")
 
-    all_on_target_gpu = all(isinstance(t, torch.Tensor) and t.is_cuda and t.device == dev for t in tensors)
+    norm_all = [_normalize_waveform_ct(t, layout) for t in tensors]
+    all_on_target_gpu = all(t.is_cuda and t.device == dev for t in norm_all)
 
-    # Stream CPU inputs in bounded groups so passing hundreds of CPU arrays never spikes VRAM
-    group_sz = n if all_on_target_gpu else max(1, min(32, max_batch // 16 if max_batch >= 16 else 8))
+    # Stream CPU inputs in <= 512 MiB pinned DMA groups so 64x15s (366 MiB) runs in 1 batch
+    max_group_elems = (512 * 1024 * 1024) // 4
     all_blobs = []
 
     with torch.cuda.device(dev):
-        for g0 in range(0, n, group_sz):
-            g1 = min(n, g0 + group_sz)
-            sub_ct = [_normalize_waveform_to_ct_gpu(tensors[k], layout, dev) for k in range(g0, g1)]
+        g0 = 0
+        while g0 < n:
+            if all_on_target_gpu:
+                g1 = n
+            else:
+                acc_el = 0
+                g1 = g0
+                while g1 < n and (g1 == g0 or acc_el + int(norm_all[g1].numel()) <= max_group_elems):
+                    acc_el += int(norm_all[g1].numel())
+                    g1 += 1
+            sub_ct = _batch_to_gpu_ct(norm_all[g0:g1], dev)
             if sr == 48000:
                 t48_list = sub_ct
             else:
@@ -1005,6 +1064,7 @@ def encode_opus_gpu(
             )
             all_blobs.extend(sub_blobs)
             del sub_ct, t48_list
+            g0 = g1
 
     if out_paths is not None:
         _write_opus_files(all_blobs, out_paths)

@@ -19,18 +19,19 @@ Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedic
 - **CPU `soundfile`-grade `float32` accuracy (~3 ULP)**:
   - Uses official `libopus 1.5.2` `!FIXED_POINT` (`opus_decode_float`) on the GPU across **SILK, Hybrid, and CELT** at all bitrates, **1ch (mono) and 2ch (stereo)**.
   - With the default 500 ms convergence preroll, 1-second GPU parallel decoding matches single-threaded CPU `libsndfile` (`soundfile.read(..., dtype="float32")`) within `max |GPU - CPU| <= 3.58e-7` (RMS diff `-165` to `-186 dBFS`), preserving sub-16-bit quiet tails (`< -96 dBFS`) and unclipped `> 1.0` float32 peaks.
-- **Direct-to-VRAM GPU decoding & fused Kaiser FIR resampling (`48k`, `44.1k`, `24k`, `16k`)**:
-  - Zero device-to-host roundtrips; outputs `(C, T)` or `(T, C)` PyTorch CUDA tensors directly on the target GPU (`cuda:0`, `cuda:1`, ...):
-    - `sr=48000` (`float32` or `int16`) — Direct write with `0 MiB` intermediate concat buffer.
-    - `sr=44100` (`float32`) — Batched `147/160` polyphase Kaiser FIR resampler (38 taps/phase, `rolloff=0.945`).
-    - `sr=24000` (`float32`) — Batched `1/2` 49-tap Kaiser FIR resampler (ideal for 24 kHz TTS / neural audio codecs).
-    - `sr=16000` (`float32`) — Batched `1/3` 49-tap Kaiser FIR resampler (ideal for ASR / SSL pipelines).
+- **Direct-to-VRAM GPU decoding & online fused Kaiser FIR resampling (`48k`, `44.1k`, `24k`, `16k` — `0 B` intermediate `d_cat` buffer)**:
+  - Full-scratch zero-`ALLOC` Warp-cooperative CELT decoder (`<= 128` regs, `16 warps/SM`, `0 MiB` extra CUDA stack, all `2.5 / 5 / 10 / 20 ms` frame sizes and `code=0..3` packets) plus SILK/Hybrid fallback.
+  - Zero device-to-host roundtrips and **zero intermediate full-waveform `48 kHz` buffer** across all sample rates; outputs `(C, T)` or `(T, C)` PyTorch CUDA tensors directly on the target GPU (`cuda:0`, `cuda:1`, ...):
+    - `sr=48000` (`float32` or `int16`) — Direct Warp-scan write (`0 B` intermediate concat buffer).
+    - `sr=44100` (`float32`) — Online sliding-window `147/160` polyphase Kaiser FIR resampler (38 taps/phase, `rolloff=0.945`).
+    - `sr=24000` (`float32`) — Online sliding-window `1/2` 49-tap Kaiser FIR resampler (ideal for 24 kHz TTS / neural audio codecs).
+    - `sr=16000` (`float32`) — Online sliding-window `1/3` 49-tap Kaiser FIR resampler (ideal for ASR / SSL pipelines).
 - **Hardened against real-world messy corpora**:
   - **Transcoded OGG `granule_position` tolerance**: Handles Vorbis/WMA/ASF-remuxed `.opus` files carrying positive start-PTS offsets or mid-stream rounding jitter (where `libsndfile` / `soundfile` aborts or truncates) via `ffmpeg`-style page-local delta trimming, matching `ffmpeg` sample counts to the exact sample.
   - **Per-item batch error isolation (`on_error="none"`)**: Empty files, non-OGG headers, or mid-stream corrupt Opus packets return `None` (plus diagnostic metadata) at the failed index without aborting or perturbing valid items in the batch.
   - **Sample-accurate sub-range slicing (`starts_48k`, `lens_48k`)**: Decodes sub-windows on GPU without decoding full multi-minute recordings.
-- **Floating-point GPU Opus encoder (`encode_opus_gpu` / `encode_opus`)**:
-  - Encodes `(C, T)` or `(T, C)` waveforms (`48k`, `44.1k`, `24k`, `16k`, zero `torchaudio` dependency) directly into RFC 7845 `.opus` bytes on GPU (`!FIXED_POINT` CELT, `lsb_depth=24`, `0 MiB` extra CUDA stack) with multi-threaded C++ OGG muxing.
+- **Full-scratch zero-`ALLOC` GPU Opus encoder + GPU-native RFC 7845 OGG muxer (`encode_opus_gpu` / `encode_opus`)**:
+  - Encodes `(C, T)` or `(T, C)` waveforms (`48k`, `44.1k`, `24k`, `16k`, zero `torchaudio` dependency) directly into finished RFC 7845 `.opus` bytes on GPU (`<= 128` regs, `16 warps/SM`, `0 MiB` extra CUDA stack, GPU-native OGG page assembly + 32-lane parallel GF(2) CRC32, single pinned D2H DMA).
   - Unified `encode_opus(..., backend="auto")` uses GPU CELT for `>= 64 kbps` and automatically dispatches `< 64 kbps` speech bitrates to the bundled GIL-free AVX2 CPU `libopus 1.5.2` encoder (SILK/Hybrid + tonality analysis).
 
 ---
@@ -53,35 +54,19 @@ Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedic
 
 ---
 
-## Reference GPU Benchmarks
-
-> *Reference measurements on Windows 11 with a **power-limited** NVIDIA GeForce RTX 4070 Ti SUPER (~96 W average draw during benchmark) while host CPU cores were ~95% utilized by background workloads (and RTX 3090 on corpus scan). Numbers are provided as order-of-magnitude guidance rather than peak-TDP limits.*
-
-| Workload | CPU Baseline | `gpu-opus` (GPU) | Speedup / Notes |
-|---|---|---|---|
-| **17.0 min stereo** (256 kbps) -> `48 kHz` `f32` | `2,323 ms` (`soundfile` 1T) | **`260 ms`** (~0.4 CPU core) | **8.9x faster**, direct to VRAM |
-| **17.0 min stereo** (256 kbps) -> `24 kHz` `f32` | `2,323 ms` + resample | **`257 ms`** (~0.4 CPU core) | **9.0x+ faster** (fused 1/2 Kaiser FIR) |
-| **17.0 min stereo** (256 kbps) -> `44.1 kHz` `f32` | `2,323 ms` + resample | **`548 ms`** (~0.4 CPU core) | **4.2x+ faster** (fused 147/160 Kaiser FIR) |
-| **64 x 15 s (16 min) stereo** -> `48 kHz` `f32` | `384 ms` (`soundfile` 8T, ~6.6 cores) | **`253 ms`** (~0.4 CPU core) | **3,790x realtime**, frees ~6 CPU cores |
-| **256 x 15 s (64 min) mono** -> `24 kHz` `f32` | — | **`281–342 ms`** (`stride=4..16`) | **> 11,000x realtime** |
-| **9,590 files (16.9 h) mixed corpus scan** (`48 kHz`) | Fails on 163/9,590 in `soundfile` | **`30.6 s`** on RTX 3090 (0.21 core) | **0 failures**, exact sample match w/ `ffmpeg` |
-| **Encode 64 x 15 s (16 min) stereo** -> `256 kbps` | `1,130 ms` (`ffmpeg` x8) / `880 ms` (`full_cpu` 8T) | **`530 ms`** (`c=10`) / **`416 ms`** (`c=5`) | **1,810–2,305x realtime**, ~0.4–0.9 CPU core |
-
----
-
 ## When to Use GPU vs CPU / SSD Cache (Scope & Limitations)
 
 Opus packets are sequentially range-coded every 20 ms. `gpu-opus` achieves GPU parallelism by splitting audio into **1-second independent chains** (each warmed up by a short preroll so decoder/encoder states converge) and running hundreds to thousands of chains concurrently across CUDA threads:
 
 1. **Batch multiple short files together**:
-   - Decoding **1 short clip (`< 10 s`) alone** only launches a handful of chains and takes ~50–140 ms (slower than CPU `soundfile`'s ~15 ms). Always pass a batch (e.g., 32–512 files/buffers) in a single `decode_opus(items)` call.
+   - Decoding **1 short clip (`< 10 s`) alone** only launches a handful of chains and leaves most GPU SMs idle (where CPU `soundfile` is faster). Always pass a batch (e.g., 32–512 files/buffers) in a single `decode_opus(items)` call.
 2. **Multi-epoch deep learning training**:
    - If a training loop reads the exact same dataset for many epochs and fast NVMe SSD space is available, pre-decoding once to uncompressed shards/memmap avoids repeated codec decoding altogether. `gpu-opus` is ideal for **creating** those shards on GPU, **1-pass corpus scanning/filtering**, **GPU-accelerated Opus dataset archiving**, or **on-the-fly streaming** when CPU cores are saturated or disk space requires keeping `.opus`.
 3. **GPU Encoder (`encode_opus_gpu`) scope**:
    - Targets **`>= 64 kbps` (recommended `96–256 kbps`) CELT Fullband** (1ch/2ch, 20 ms frames). Because it bypasses `OpusEncoder`'s sequential CPU lookahead tonality pre-analysis (`tonality_analysis`), 256 kbps voiced speech SNR is ~`0.9 dB` lower than full CPU `libopus` (`26.9 dB` vs `27.8 dB`, high-band spectral diff `< 0.16 dB`).
    - Passing `< 64000` bps to `encode_opus_gpu` raises a `ValueError` by default; use `encode_opus(..., backend="auto")` (or `full_cpu_encode_f32_to_ogg`) to automatically encode low-bitrate speech with official SILK/Hybrid.
 4. **`DataLoader` multiprocessing caution**:
-   - Loading the GPU decoder (`cuopus_decode`) sets `cudaLimitStackSize = 4,432 B/thread` (`330 MiB` one-time CUDA stack pool on RTX 4070 Ti SUPER [66 SMs], `410 MiB` on RTX 3090 [82 SMs]). Do **not** initialize `gpu_opus` inside multiple `DataLoader(num_workers > 0)` worker processes; call it from a single parent/producer process.
+   - Pure-CELT decoding and GPU encoding use **0 B stack frames** (`cudaLimitStackSize = 1,024 B/thread`, **`0 MiB` extra stack pool**). Decoding SILK or Hybrid speech streams raises `cudaLimitStackSize` on demand (~`1.5 KiB/thread`) for that process. As with all CUDA libraries, prefer calling `gpu_opus` from a single parent/producer process rather than spawning separate CUDA contexts inside `DataLoader(num_workers > 0)` workers.
 
 ---
 
@@ -127,7 +112,7 @@ tensors, metas = co.decode_opus(
     sr=24000,              # 48000, 44100, 24000, or 16000
     dtype="float32",       # "float32" or "int16" (int16 at sr=48000)
     layout="CT",           # "CT" -> (channels, samples) or "TC" -> (samples, channels)
-    max_batch=256,         # strictly caps temporary workspace VRAM (~210-280 MiB)
+    max_batch=256,         # strictly caps temporary workspace VRAM across all sample rates
     on_error="none",       # isolates corrupt items as None instead of raising
     device="cuda:0",       # multi-GPU safe ("cuda:0", "cuda:1", ...)
     return_meta=True,
@@ -163,10 +148,10 @@ co.release_enc_workspaces()
 
 ## GPU VRAM Usage Accounting
 
-| Component | Per-Process CUDA Stack Pool | Reusable Workspace (`max_batch=256`) | Reusable Workspace (`max_batch=512`) |
+| Component | Per-Process CUDA Stack Pool | Reusable Workspace (`64 x 15s` stereo, all rates) | Reusable Workspace (`max_batch=16`) |
 |---|---|---|---|
-| **GPU Decoder (`cuopus_decode`)** | `330 MiB` (RTX 4070 TiS) / `410 MiB` (RTX 3090) | ~`210 MiB` (`48k`) / ~`279 MiB` (`44.1k`/`24k`/`16k`) | ~`374 MiB` (`48k`) / ~`520 MiB` (`44.1k`/`24k`/`16k`) |
-| **GPU Encoder (`cuopus_encode`)** | **`0 MiB`** (`1,024 B` default stack) | **`43 MiB`** | **`86 MiB`** |
+| **GPU Decoder (`cuopus_decode`)** | **`0 MiB`** for pure CELT (`1,024 B` default stack; SILK/Hybrid raises on demand) | **`~84 MiB`** across `48k` / `44.1k` / `24k` / `16k` (`0 B` `d_cat`) | **`~4.8 MiB`** |
+| **GPU Encoder (`cuopus_encode`)** | **`0 MiB`** (`1,024 B` default stack) | **`~228 MiB`** (incl. pitch/tonality prepass + GPU OGG mux) | **`~15 MiB`** |
 
 Calling `co.release_workspaces()` and `co.release_enc_workspaces()` frees all reusable device and pinned host buffers back to `0 B`.
 

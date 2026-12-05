@@ -10,6 +10,21 @@
 #define CUOPUS_DEVICE_H
 
 #include <stddef.h>
+#include <stdint.h>
+
+/* Precomputed parallel pitch + subharmonic correlation packet for CELT run_prefilter */
+struct CuopusPitchPrecomp {
+    int16_t valid;
+    int16_t T0;
+    float   xx;
+    float   xy0;
+    float   yy0;
+    float   xy_cand[14]; /* k = 2..15 */
+    float   yy_cand[14]; /* k = 2..15 */
+    float   xc_m1[15];   /* k = 0..14 (k_sub = 1..15): lag Tk - 1 */
+    float   xc_0[15];    /* k = 0..14 (k_sub = 1..15): lag Tk     */
+    float   xc_p1[15];   /* k = 0..14 (k_sub = 1..15): lag Tk + 1 */
+};
 
 #if defined(CUOPUS_CUDA) && defined(__CUDACC__)
 #define CUOPUS_DEVFN __device__
@@ -26,18 +41,47 @@
 #endif
 #define CUOPUS_DEVDATA __device__
 
-/* CUDA device code has memcpy/memset builtins but no memmove; the ported
- * sources' silk_memmove/OPUS_MOVE are redirected here (see port_silk.py). */
-__device__ static inline void *cuopus_memmove(void *dst, const void *src, size_t n)
+__device__ static __forceinline__ float cuopus_exp2f(float x)
 {
+    float r;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+/* CUDA device code has memcpy/memset builtins but no memmove; the ported
+ * sources' silk_memmove/OPUS_MOVE are redirected here (see port_silk.py).
+ * Fast 32-bit word path handles aligned float/int32 buffers (decode_mem, prefilter_mem). */
+__device__ static __forceinline__ void *cuopus_memmove(void *dst, const void *src, size_t n)
+{
+    if (dst == src || n == 0) return dst;
+    if ((((uintptr_t)dst | (uintptr_t)src | n) & 3u) == 0u) {
+        uint32_t *d32 = (uint32_t *)dst;
+        const uint32_t *s32 = (const uint32_t *)src;
+        size_t nw = n >> 2;
+        if (d32 < s32) {
+            size_t i = 0;
+            for (; i + 4 <= nw; i += 4) {
+                uint32_t a = s32[i], b = s32[i + 1], c = s32[i + 2], e = s32[i + 3];
+                d32[i] = a; d32[i + 1] = b; d32[i + 2] = c; d32[i + 3] = e;
+            }
+            for (; i < nw; i++) d32[i] = s32[i];
+        } else {
+            size_t i = nw;
+            while (i >= 4) {
+                i -= 4;
+                uint32_t a = s32[i], b = s32[i + 1], c = s32[i + 2], e = s32[i + 3];
+                d32[i + 3] = e; d32[i + 2] = c; d32[i + 1] = b; d32[i] = a;
+            }
+            while (i-- > 0) d32[i] = s32[i];
+        }
+        return dst;
+    }
     char *d = (char *)dst;
     const char *s = (const char *)src;
-    size_t i;
-    if (d == s || n == 0) return dst;
     if (d < s) {
-        for (i = 0; i < n; i++) d[i] = s[i];
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
     } else {
-        for (i = n; i-- > 0;) d[i] = s[i];
+        for (size_t i = n; i-- > 0;) d[i] = s[i];
     }
     return dst;
 }

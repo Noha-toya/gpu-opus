@@ -44,7 +44,7 @@ python -X utf8 scripts\gen_celt_enc_float.py
 if errorlevel 1 exit /b 1
 
 echo === [2/5] Building CUDA Floating-Point OGG/Opus Decoder (out\cuopus_decode.dll) ===
-nvcc -O2 -diag-suppress 20039 -allow-unsupported-compiler %CUOPUS_GENCODE% -rdc=true ^
+nvcc -O3 -diag-suppress 20039 -allow-unsupported-compiler %CUOPUS_GENCODE% ^
   -DCUOPUS_CUDA -DOPUS_BUILD -D_CRT_SECURE_NO_WARNINGS ^
   -Xcompiler "/utf-8 /MD /wd4244 /wd4267 /wd4305 /wd4018 /wd4804" ^
   -Isrc -Ibuild_gen -Ibuild_gen\gen_float -Ibuild_gen\gen_float\silk -Ibuild_gen\gen_float\celt -Ibuild_gen\gen_float\include ^
@@ -52,7 +52,7 @@ nvcc -O2 -diag-suppress 20039 -allow-unsupported-compiler %CUOPUS_GENCODE% -rdc=
 if errorlevel 1 exit /b 1
 
 echo === [3/5] Building CUDA Floating-Point CELT Fullband Encoder (out\cuopus_encode.dll) ===
-nvcc -O2 -diag-suppress 20039 -allow-unsupported-compiler %CUOPUS_GENCODE% -rdc=true ^
+nvcc -O3 -diag-suppress 20039 -allow-unsupported-compiler %CUOPUS_GENCODE% ^
   -DCUOPUS_CUDA -DOPUS_BUILD -D_CRT_SECURE_NO_WARNINGS ^
   -Xcompiler "/utf-8 /MD /wd4244 /wd4267 /wd4305 /wd4018 /wd4804" ^
   -Isrc -Ibuild_gen -Ibuild_gen\gen_float -Ibuild_gen\gen_float\silk -Ibuild_gen\gen_float\celt -Ibuild_gen\gen_float\include ^

@@ -19,6 +19,7 @@
 #include "gen_float/celt/mdct.c"
 #include "gen_float/celt/modes.c"          /* pulls static_modes_float.h */
 #include "gen_float/celt/quant_bands.c"
+#define CUOPUS_BANDS_MODE 0
 #include "gen_float/celt/rate.c"
 #include "gen_float/celt/bands.c"
 #include "gen_float/celt/celt.c"

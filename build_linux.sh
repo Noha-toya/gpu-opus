@@ -15,13 +15,13 @@ echo "=== [1/5] Generating floating-point CUDA device sources from vendor/opus-1
 INCS="-Isrc -Ibuild_gen -Ibuild_gen/gen_float -Ibuild_gen/gen_float/silk -Ibuild_gen/gen_float/celt -Ibuild_gen/gen_float/include"
 
 echo "=== [2/5] Building CUDA Floating-Point OGG/Opus Decoder (out/libcuopus_decode.so) ==="
-nvcc -O2 -diag-suppress 20039 $CUOPUS_GENCODE -rdc=true \
+nvcc -O3 -diag-suppress 20039 $CUOPUS_GENCODE \
   -DCUOPUS_CUDA -DOPUS_BUILD \
   -Xcompiler "-fPIC -pthread -Wno-unused-function" \
   $INCS -shared src/cuopus_decode.cu -o out/libcuopus_decode.so
 
 echo "=== [3/5] Building CUDA Floating-Point CELT Fullband Encoder (out/libcuopus_encode.so) ==="
-nvcc -O2 -diag-suppress 20039 $CUOPUS_GENCODE -rdc=true \
+nvcc -O3 -diag-suppress 20039 $CUOPUS_GENCODE \
   -DCUOPUS_CUDA -DOPUS_BUILD \
   -Xcompiler "-fPIC -pthread -Wno-unused-function" \
   $INCS -shared src/cuopus_encode.cu -o out/libcuopus_encode.so

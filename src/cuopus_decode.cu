@@ -1,13 +1,6 @@
-/* cuopus_decode.cu — Floating-point (!FIXED_POINT) CUDA OGG-Opus batch & slice decoder.
- *
- * Key architecture features:
- *   - Official libopus 1.5.2 floating-point decode path (opus_decode_float, !FIXED_POINT)
- *   - Single-pass zero-copy OGG demux + C++11 multi-threaded header/chain planning
- *   - Pinned host staging memory (cudaHostAlloc) for full-bandwidth H2D/D2H DMA
- *   - Multi-GPU safe per-device workspaces (up to 16 CUDA devices in one process)
- *   - Strictly bounded workspace VRAM across ALL output sample rates (48k, 44.1k, 24k, 16k)
- *   - Single-launch batched Kaiser FIR resamplers (44.1 kHz, 24 kHz, 16 kHz)
- *   - Tolerates Vorbis/WMA-transcoded OGG granule_position offsets & isolates per-item errors
+/* cuopus_decode.cu — Floating-point (!FIXED_POINT) CUDA OGG-Opus batch & slice decoder
+ * with zero-ALLOC full-scratch pure-CELT kernel (all frame sizes 2.5..20 ms, code 0..3)
+ * and online fused Kaiser FIR resampling (48k / 44.1k / 24k / 16k -> 0 B intermediate d_cat!).
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -50,7 +43,8 @@ static const void *win_memmem(const void *haystack, size_t hlen, const void *nee
 #include "cuopus_demux.h"
 
 #define MAX_CUDA_DEVS    16
-#define ARENA_BYTES      (128u * 1024u)
+/* 64 KiB + 384B (3-cacheline odd skew) for fallback SILK/Hybrid/PLC arena */
+#define ARENA_BYTES      (64u * 1024u + 384u)
 #define BLOCK_DEC        64
 #define MAX_PKT_SAMPLES  5760
 #define DEF_MAX_BATCH    2048
@@ -85,15 +79,13 @@ enum {
     MODE_F32_24K  = 4
 };
 
-__device__ char     *cuopus_arena_base;
-__device__ size_t    cuopus_arena_per_thread;
-__device__ char    **cuopus_arena_tops;
-__device__ int      *cuopus_arena_ovf;
-__device__ size_t    cuopus_arena_stride;
-
 __constant__ float cuopus_rs16_taps[RS16_TAPS];
 __constant__ float cuopus_rs24_taps[RS24_TAPS];
-__constant__ float cuopus_rs44_taps[RS44_UP][RS44_TAPS];
+/* Transposed [RS44_TAPS][RS44_UP] in global read-only memory (L1/__ldg) */
+__device__ const float *cuopus_rs44_taps_ptr;
+
+/* Per-slot scratch for SILK/Hybrid/PLC: pkt_buf[5760*2] + rs_win[2][1024] + 96 skew */
+#define PKT_SCRATCH_FLOATS (MAX_PKT_SAMPLES * 2 + 2048 + 96)
 
 struct cu_chain_res {
     int stop_reason;
@@ -101,18 +93,216 @@ struct cu_chain_res {
     unsigned frames;
 };
 
-struct cu_rs_job {
-    uint64_t src_elem_off;
-    float   *out_ptr;
-    int64_t  in_frames;
-    int64_t  out_frames;
-    uint64_t elem_start;
-    uint64_t elem_end;
-    int      ch;
-    int      pad;
+struct cu_chain_out_desc {
+    void    *dst_ptr;     /* Direct output tensor out_devs[f] for ALL modes (0 B d_cat!) */
+    uint64_t tot_frames;  /* item_keep48 (total 48 kHz frames of the item/slice) */
+    uint64_t out_frames;  /* item_outf (total output frames in target sr) */
+    uint64_t chain_f0;    /* chain start 48 kHz frame in item/slice */
+    uint64_t rs_m0;       /* first output frame owned by this chain (44.1k/24k/16k) */
+    uint64_t rs_m1;       /* end output frame owned by this chain (44.1k/24k/16k) */
+    uint32_t trim;
+    uint32_t keep;
 };
 
-/* Floating-point multi-channel (1ch or 2ch per chain) decode kernel */
+#include "cuopus_celt_scratch_dec.cuh"
+
+/* Stream kept 48 kHz samples from SILK/Hybrid/PLC packet buffer directly to destination */
+__device__ __noinline__ static void cuopus_emit_packet_48k_scalar(
+    const float *__restrict__ pkt_buf,
+    unsigned pkt_f0,
+    unsigned pkt_nf,
+    int ch,
+    int mode,
+    const cu_chain_out_desc *__restrict__ desc)
+{
+    unsigned trim = desc->trim;
+    unsigned keep = desc->keep;
+    unsigned pkt_f1 = pkt_f0 + pkt_nf;
+    unsigned keep_end = trim + keep;
+    if (keep == 0u || pkt_f1 <= trim || pkt_f0 >= keep_end) return;
+
+    unsigned ov0 = (pkt_f0 > trim) ? pkt_f0 : trim;
+    unsigned ov1 = (pkt_f1 < keep_end) ? pkt_f1 : keep_end;
+    unsigned k0  = ov0 - pkt_f0;
+    unsigned cnt = ov1 - ov0;
+    size_t local_f0 = (size_t)(ov0 - trim);
+    const float *src = pkt_buf + (size_t)k0 * (size_t)ch;
+
+    if (mode == MODE_S16_48K) {
+        size_t out_f = (size_t)desc->chain_f0 + local_f0;
+        int16_t *dst = (int16_t *)desc->dst_ptr + out_f * (size_t)ch;
+        size_t n_el = (size_t)cnt * (size_t)ch;
+        for (size_t i = 0; i < n_el; i++) dst[i] = FLOAT2INT16(src[i]);
+    } else {
+        size_t out_f = (size_t)desc->chain_f0 + local_f0;
+        size_t tot_f = (size_t)desc->tot_frames;
+        float *dst = (float *)desc->dst_ptr;
+        if (ch == 2) {
+            float *d0 = dst + out_f;
+            float *d1 = dst + tot_f + out_f;
+            for (unsigned i = 0; i < cnt; i++) {
+                d0[i] = src[2u * i + 0u];
+                d1[i] = src[2u * i + 1u];
+            }
+        } else {
+            float *d0 = dst + out_f;
+            for (unsigned i = 0; i < cnt; i++) d0[i] = src[i];
+        }
+    }
+}
+
+/* Pure-scalar online Kaiser FIR resampler for SILK/Hybrid/PLC chains (0 warp-sync, 0 B d_cat!) */
+__device__ __noinline__ static void cuopus_emit_packet_resampled_scalar(
+    CuopusOnlineRsState *rs,
+    float (*rs_win)[1024],
+    const float *__restrict__ pkt_buf,
+    unsigned pkt_f0,
+    unsigned pkt_nf,
+    int ch,
+    int mode,
+    const cu_chain_out_desc *__restrict__ desc)
+{
+    if (!rs->active || rs->m_cur >= rs->m_end || pkt_nf == 0u) return;
+
+    int64_t f_t0  = (int64_t)desc->chain_f0 + (int64_t)pkt_f0 - (int64_t)desc->trim;
+    int64_t f_t1  = f_t0 + (int64_t)pkt_nf;
+    int64_t lo_in = rs->lo_in;
+    int64_t hi_in = rs->hi_in;
+    int64_t ov0   = (f_t0 > lo_in) ? f_t0 : lo_in;
+    int64_t ov1   = (f_t1 < hi_in) ? f_t1 : hi_in;
+    if (ov1 <= ov0) return;
+
+    int64_t in_frames  = (int64_t)desc->tot_frames;
+    int64_t out_frames = (int64_t)desc->out_frames;
+    float *dst_base    = (float *)desc->dst_ptr;
+    const float *__restrict__ taps44 = cuopus_rs44_taps_ptr;
+
+    int total_push = (int)(ov1 - ov0);
+    int src_off    = (int)(ov0 - f_t0);
+
+    for (int p_off = 0; p_off < total_push; p_off += 960) {
+        int chunk = (total_push - p_off < 960) ? (total_push - p_off) : 960;
+        int w_pos = rs->win_len;
+        const float *s_inter = pkt_buf + (size_t)(src_off + p_off) * (size_t)ch;
+        if (ch == 2) {
+            for (int i = 0; i < chunk; i++) {
+                rs_win[0][w_pos + i] = s_inter[2 * i + 0];
+                rs_win[1][w_pos + i] = s_inter[2 * i + 1];
+            }
+        } else {
+            for (int i = 0; i < chunk; i++) rs_win[0][w_pos + i] = s_inter[i];
+        }
+        int     win_len = w_pos + chunk;
+        int64_t win_t0  = rs->win_t0;
+        int64_t cur_end = win_t0 + (int64_t)win_len;
+        int64_t m_cur   = rs->m_cur;
+        int64_t m_end   = rs->m_end;
+
+        int64_t m_ready = m_cur;
+        if (cur_end >= hi_in) {
+            m_ready = m_end;
+        } else if (mode == MODE_F32_44K1) {
+            if (cur_end >= 20) {
+                int64_t mr = ((cur_end - 20) * 147 + 146) / 160 + 1;
+                m_ready = (mr < m_cur) ? m_cur : ((mr < m_end) ? mr : m_end);
+            }
+        } else if (mode == MODE_F32_24K) {
+            if (cur_end >= 25) {
+                int64_t mr = (cur_end - 25) / 2 + 1;
+                m_ready = (mr < m_cur) ? m_cur : ((mr < m_end) ? mr : m_end);
+            }
+        } else {
+            if (cur_end >= 25) {
+                int64_t mr = (cur_end - 25) / 3 + 1;
+                m_ready = (mr < m_cur) ? m_cur : ((mr < m_end) ? mr : m_end);
+            }
+        }
+
+        if (m_ready > m_cur) {
+            for (int c = 0; c < ch; c++) {
+                const float *__restrict__ sw = rs_win[c];
+                float *__restrict__ dst_ch = dst_base + (size_t)c * (size_t)out_frames;
+                if (mode == MODE_F32_44K1) {
+                    for (int64_t m = m_cur; m < m_ready; m++) {
+                        uint64_t unum = (uint64_t)m * (uint64_t)RS44_DOWN;
+                        uint64_t uq   = __umul64hi(unum, 0xDEE95C4CA037BA58ULL) >> 7;
+                        int r         = (int)(unum - uq * (uint64_t)RS44_UP);
+                        int64_t b_in  = (int64_t)uq - RS44_HALF + 1;
+                        float acc = 0.0f;
+                        if (b_in >= 0 && b_in + RS44_TAPS <= in_frames) {
+                            const float *s = sw + (b_in - win_t0);
+                            #pragma unroll
+                            for (int j = 0; j < RS44_TAPS; j++) acc = fmaf(__ldg(&taps44[j * RS44_UP + r]), s[j], acc);
+                        } else {
+                            #pragma unroll
+                            for (int j = 0; j < RS44_TAPS; j++) {
+                                int64_t t = b_in + j;
+                                float v = (t >= 0 && t < in_frames) ? sw[t - win_t0] : 0.0f;
+                                acc = fmaf(__ldg(&taps44[j * RS44_UP + r]), v, acc);
+                            }
+                        }
+                        dst_ch[m] = acc;
+                    }
+                } else if (mode == MODE_F32_24K) {
+                    for (int64_t m = m_cur; m < m_ready; m++) {
+                        int64_t b_in = 2 * m - RS24_PAD;
+                        float acc = 0.0f;
+                        for (int j = 0; j < RS24_TAPS; j++) {
+                            int64_t t = b_in + j;
+                            float v = (t >= 0 && t < in_frames) ? sw[t - win_t0] : 0.0f;
+                            acc = fmaf(cuopus_rs24_taps[j], v, acc);
+                        }
+                        dst_ch[m] = acc;
+                    }
+                } else {
+                    for (int64_t m = m_cur; m < m_ready; m++) {
+                        int64_t b_in = 3 * m - RS16_PAD;
+                        float acc = 0.0f;
+                        for (int j = 0; j < RS16_TAPS; j++) {
+                            int64_t t = b_in + j;
+                            float v = (t >= 0 && t < in_frames) ? sw[t - win_t0] : 0.0f;
+                            acc = fmaf(cuopus_rs16_taps[j], v, acc);
+                        }
+                        dst_ch[m] = acc;
+                    }
+                }
+            }
+
+            if (m_ready < m_end) {
+                int64_t u_next;
+                int pad_l;
+                if (mode == MODE_F32_44K1) {
+                    uint64_t unum = (uint64_t)m_ready * (uint64_t)RS44_DOWN;
+                    u_next = (int64_t)(__umul64hi(unum, 0xDEE95C4CA037BA58ULL) >> 7);
+                    pad_l  = RS44_HALF - 1;
+                } else if (mode == MODE_F32_24K) {
+                    u_next = 2 * m_ready;
+                    pad_l  = RS24_PAD;
+                } else {
+                    u_next = 3 * m_ready;
+                    pad_l  = RS16_PAD;
+                }
+                int64_t need_lo = (u_next > pad_l) ? (u_next - pad_l) : 0;
+                if (need_lo > cur_end) need_lo = cur_end;
+                if (need_lo > win_t0) {
+                    int drop  = (int)(need_lo - win_t0);
+                    int rem_w = win_len - drop;
+                    for (int c = 0; c < ch; c++) {
+                        for (int i = 0; i < rem_w; i++) rs_win[c][i] = rs_win[c][i + drop];
+                    }
+                    win_t0  = need_lo;
+                    win_len = rem_w;
+                }
+            }
+            rs->m_cur = m_ready;
+        }
+        rs->win_t0  = win_t0;
+        rs->win_len = win_len;
+        if (rs->m_cur >= m_end) break;
+    }
+}
+
+/* Floating-point SILK + Hybrid + PLC/DTX fallback decode kernel */
 __global__ void cuopus_tts_decode_kernel(
     const unsigned char *__restrict__ data,
     const unsigned *__restrict__ off,
@@ -122,15 +312,16 @@ __global__ void cuopus_tts_decode_kernel(
     const uint8_t *__restrict__ chans,
     const int16_t *__restrict__ gains,
     int soft_clip,
+    int mode,
     int chain0, int n_batch,
     cu_opus_decoder *states,
-    float *pcm,
-    const unsigned long long *__restrict__ pcm_elem_off,
+    float *pcm_scratch,
+    const cu_chain_out_desc *__restrict__ out_desc,
     cu_chain_res *res)
 {
-    size_t gt = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (gt % cuopus_arena_stride != 0) return;
-    int t = (int)(gt / cuopus_arena_stride);
+    if (!data) return;
+    int t = 0;
+    if (!cuopus_lane_slot(&t)) return;
     if (t >= n_batch) return;
 
     cuopus_stack_reset();
@@ -146,7 +337,24 @@ __global__ void cuopus_tts_decode_kernel(
         return;
     }
 
-    float *out = pcm + pcm_elem_off[t];
+    float *slot_base = pcm_scratch + (size_t)t * (size_t)PKT_SCRATCH_FLOATS;
+    float *pkt_buf   = slot_base;
+    float (*rs_win)[1024] = (float (*)[1024])(slot_base + MAX_PKT_SAMPLES * 2);
+    const cu_chain_out_desc *desc = &out_desc[c];
+
+    int direct_48k = (mode == MODE_S16_48K || mode == MODE_F32_48K);
+    CuopusOnlineRsState rs;
+    rs.active  = (!direct_48k && desc->rs_m0 < desc->rs_m1) ? 1 : 0;
+    rs.m_cur   = (int64_t)desc->rs_m0;
+    rs.m_end   = (int64_t)desc->rs_m1;
+    int64_t cf0   = (int64_t)desc->chain_f0;
+    int64_t cend  = cf0 + (int64_t)desc->keep;
+    int64_t in_f  = (int64_t)desc->tot_frames;
+    rs.lo_in   = (cf0 > 24) ? (cf0 - 24) : 0;
+    rs.hi_in   = (cend + 24 < in_f) ? (cend + 24) : in_f;
+    rs.win_t0  = rs.lo_in;
+    rs.win_len = 0;
+
     unsigned frames = 0;
     int stop = 0, n = (int)npkts[c];
     for (int k = 0; k < n; k++) {
@@ -155,135 +363,20 @@ __global__ void cuopus_tts_decode_kernel(
             st,
             data + off[p],
             (int)len[p],
-            out + (size_t)frames * (size_t)ch,
+            pkt_buf,
             MAX_PKT_SAMPLES,
             soft_clip);
         if (ret < 0) { stop = ret; break; }
+        if (direct_48k) {
+            cuopus_emit_packet_48k_scalar(pkt_buf, frames, (unsigned)ret, ch, mode, desc);
+        } else {
+            cuopus_emit_packet_resampled_scalar(&rs, rs_win, pkt_buf, frames, (unsigned)ret, ch, mode, desc);
+        }
         frames += (unsigned)ret;
     }
     res[c].stop_reason = stop;
     res[c].frames = frames;
-    res[c].ovf = cuopus_arena_ovf[cuopus_tid()];
-}
-
-/* Trim preroll/preskip and compact interleaved float32 samples per chain into chunk d_cat */
-__global__ void cuopus_tts_compact_kernel(
-    const float *__restrict__ pcm,
-    const unsigned long long *__restrict__ pcm_elem_off,
-    const unsigned *__restrict__ trim_frames,
-    const unsigned *__restrict__ keep_frames,
-    const uint8_t *__restrict__ chans,
-    const unsigned long long *__restrict__ dst_elem_off,
-    float *__restrict__ dst,
-    int chain0, int n_batch)
-{
-    int t = blockIdx.x;
-    if (t >= n_batch) return;
-    int c = chain0 + t;
-    unsigned ch = (unsigned)chans[c];
-    const float *src = pcm + pcm_elem_off[t] + (size_t)trim_frames[c] * ch;
-    float *d = dst + dst_elem_off[c];
-    size_t elems = (size_t)keep_frames[c] * ch;
-    for (size_t i = threadIdx.x; i < elems; i += blockDim.x) {
-        d[i] = src[i];
-    }
-}
-
-/* Zero-d_cat direct emitter for 48 kHz modes (MODE_S16_48K & MODE_F32_48K) */
-__global__ void cuopus_tts_emit_direct_48k_kernel(
-    const float *__restrict__ pcm,
-    const unsigned long long *__restrict__ pcm_elem_off,
-    const unsigned *__restrict__ trim_frames,
-    const unsigned *__restrict__ keep_frames,
-    const uint8_t *__restrict__ chans,
-    void *const *__restrict__ chain_out_ptr,
-    const unsigned long long *__restrict__ chain_item_frames,
-    const unsigned long long *__restrict__ chain_f0,
-    int mode,
-    int chain0, int n_batch)
-{
-    int t = blockIdx.x;
-    if (t >= n_batch) return;
-    int c = chain0 + t;
-    unsigned ch = (unsigned)chans[c];
-    unsigned keep = keep_frames[c];
-    const float *src = pcm + pcm_elem_off[t] + (size_t)trim_frames[c] * ch;
-    unsigned long long f0 = chain_f0[c];
-
-    if (mode == MODE_S16_48K) {
-        int16_t *dst = (int16_t *)chain_out_ptr[c] + (size_t)(f0 * ch);
-        size_t elems = (size_t)keep * ch;
-        for (size_t i = threadIdx.x; i < elems; i += blockDim.x) {
-            dst[i] = FLOAT2INT16(src[i]);
-        }
-    } else {
-        float *dst = (float *)chain_out_ptr[c];
-        unsigned long long tot_f = chain_item_frames[c];
-        size_t elems = (size_t)keep * ch;
-        for (size_t i = threadIdx.x; i < elems; i += blockDim.x) {
-            size_t k = i / ch;
-            unsigned ci = (unsigned)(i % ch);
-            dst[(size_t)ci * (size_t)tot_f + (size_t)f0 + k] = src[i];
-        }
-    }
-}
-
-/* Single-launch batched planar resampler across all items in a chunk (44.1 kHz, 24 kHz, 16 kHz) */
-__global__ void cuopus_tts_resample_batch_planar_kernel(
-    const float *__restrict__ d_cat,
-    const cu_rs_job *__restrict__ jobs,
-    int n_jobs,
-    uint64_t total_elems,
-    int mode)
-{
-    uint64_t gidx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (gidx >= total_elems) return;
-
-    int lo = 0, hi = n_jobs - 1;
-    while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (gidx >= jobs[mid].elem_end) lo = mid + 1;
-        else hi = mid;
-    }
-    const cu_rs_job jb = jobs[lo];
-    uint64_t local = gidx - jb.elem_start;
-    int64_t out_frames = jb.out_frames;
-    int64_t in_frames = jb.in_frames;
-    int ch = jb.ch;
-    int c = (int)(local / (uint64_t)out_frames);
-    int64_t m = (int64_t)(local % (uint64_t)out_frames);
-    const float *src = d_cat + jb.src_elem_off;
-
-    float acc = 0.0f;
-    if (mode == MODE_F32_44K1) {
-        int64_t num = m * RS44_DOWN;
-        int64_t q = num / RS44_UP;
-        int r = (int)(num % RS44_UP);
-        int64_t base_in = q - RS44_HALF + 1;
-#pragma unroll
-        for (int j = 0; j < RS44_TAPS; j++) {
-            int64_t t = base_in + j;
-            float v = (t >= 0 && t < in_frames) ? src[t * ch + c] : 0.0f;
-            acc = fmaf(cuopus_rs44_taps[r][j], v, acc);
-        }
-    } else if (mode == MODE_F32_24K) {
-        int64_t center = 2 * m;
-#pragma unroll
-        for (int j = 0; j < RS24_TAPS; j++) {
-            int64_t t = center - RS24_PAD + j;
-            float v = (t >= 0 && t < in_frames) ? src[t * ch + c] : 0.0f;
-            acc = fmaf(cuopus_rs24_taps[j], v, acc);
-        }
-    } else {
-        int64_t center = 3 * m;
-#pragma unroll
-        for (int j = 0; j < RS16_TAPS; j++) {
-            int64_t t = center - RS16_PAD + j;
-            float v = (t >= 0 && t < in_frames) ? src[t * ch + c] : 0.0f;
-            acc = fmaf(cuopus_rs16_taps[j], v, acc);
-        }
-    }
-    jb.out_ptr[local] = acc;
+    res[c].ovf = cuopus_get_ovf();
 }
 
 static double bessel_i0(double x)
@@ -340,13 +433,88 @@ static void make_rs44_taps(float out[RS44_UP][RS44_TAPS])
     }
 }
 
-/* Uses d->sample_off + d->toc_total directly without allocating a duplicate cumulative table. */
+/* Host RFC 6716 pure-CELT non-DTX packet check (routes ALL valid 2.5..20ms code=0..3 CELT to scratch kernel) */
+static inline int host_parse_opus_size(const uint8_t *d, int32_t rem, int32_t *out_sz)
+{
+    if (rem < 1) { *out_sz = -1; return -1; }
+    if (d[0] < 252u) { *out_sz = (int32_t)d[0]; return 1; }
+    if (rem < 2) { *out_sz = -1; return -1; }
+    *out_sz = 4 * (int32_t)d[1] + (int32_t)d[0];
+    return 2;
+}
+
+static inline int host_is_fast_celt_pkt(const uint8_t *pkt, uint32_t plen, int soft_clip)
+{
+    if (plen < 3u) return 0;
+    uint8_t toc = pkt[0];
+    uint8_t cfg = toc >> 3;
+    if (cfg < 16u) return 0; /* SILK or Hybrid */
+    uint8_t code = toc & 3u;
+    if (code == 0u) {
+        return (plen - 1u <= 1275u) ? 1 : 0;
+    }
+    if (soft_clip) return 0; /* Multi-frame int16 soft-clip runs packet-wide in fallback */
+    int32_t rem = (int32_t)plen - 1;
+    const uint8_t *p = pkt + 1;
+    if (code == 1u) {
+        if (rem & 1) return 0;
+        int32_t fl = rem >> 1;
+        return (fl >= 2 && fl <= 1275) ? 1 : 0;
+    }
+    if (code == 2u) {
+        int32_t s0 = 0;
+        int nb = host_parse_opus_size(p, rem, &s0);
+        if (nb < 0) return 0;
+        rem -= nb;
+        if (s0 < 2 || s0 > 1275 || s0 > rem) return 0;
+        int32_t s1 = rem - s0;
+        return (s1 >= 2 && s1 <= 1275) ? 1 : 0;
+    }
+    /* code == 3 */
+    if (rem < 1) return 0;
+    uint8_t ch = *p++;
+    rem--;
+    int count = (int)(ch & 0x3Fu);
+    int fsize = 120 << (cfg & 3u);
+    if (count <= 0 || count * fsize > 5760) return 0;
+    if (ch & 0x40u) {
+        int pv = 0;
+        do {
+            if (rem <= 0) return 0;
+            pv = (int)(*p++);
+            rem--;
+            int tmp = (pv == 255) ? 254 : pv;
+            rem -= tmp;
+        } while (pv == 255);
+        if (rem < 0) return 0;
+    }
+    if (!(ch & 0x80u)) {
+        /* CBR */
+        int32_t fl = rem / count;
+        if (fl * count != rem || fl < 2 || fl > 1275) return 0;
+        return 1;
+    }
+    /* VBR */
+    int32_t last_sz = rem;
+    for (int i = 0; i < count - 1; i++) {
+        int32_t si = 0;
+        int nb = host_parse_opus_size(p, rem, &si);
+        if (nb < 0) return 0;
+        rem -= nb;
+        p   += nb;
+        if (si < 2 || si > 1275 || si > rem) return 0;
+        last_sz -= nb + si;
+    }
+    return (last_sz >= 2 && last_sz <= 1275) ? 1 : 0;
+}
+
 static int build_chains_slice(
     const cu_demux_t *d,
     int64_t slice_start_48k,
     int64_t slice_len_48k,
     double seg_s,
     double preroll_ms,
+    int need_rs_pad,
     cu_chains2_t *c,
     uint32_t *out_pkt_lo,
     uint32_t *out_pkt_hi,
@@ -394,7 +562,8 @@ static int build_chains_slice(
         int64_t p1 = (p0 + step < slice_end) ? (p0 + step) : slice_end;
         int64_t toc_start = p0 + preskip;
         int64_t toc_end   = p1 + preskip;
-        int64_t start_target = (p0 == 0 && preroll <= preskip) ? 0 : (toc_start - preroll);
+        int64_t eff_pre   = (need_rs_pad && p0 > slice_start_48k && preroll < 24) ? 24 : preroll;
+        int64_t start_target = (p0 == 0 && eff_pre <= preskip) ? 0 : (toc_start - eff_pre);
         if (start_target < 0) start_target = 0;
 
         int64_t lo = 0, hi = n_pk;
@@ -407,10 +576,16 @@ static int build_chains_slice(
         int64_t first_end = ((uint32_t)(first + 1) < n_pk) ? so[first + 1] : toc_tot;
         if (first_end <= start_target && (uint32_t)(first + 1) < n_pk) first++;
 
+        int64_t toc_end_fetch = toc_end;
+        if (need_rs_pad && p1 < slice_end) {
+            int64_t p1_pad = (p1 + 24 < slice_end) ? (p1 + 24) : slice_end;
+            toc_end_fetch = p1_pad + preskip;
+        }
+
         lo = 0; hi = n_pk;
         while (lo < hi) {
             int64_t mid = (lo + hi) / 2;
-            if (so[mid] < toc_end) lo = mid + 1; else hi = mid;
+            if (so[mid] < toc_end_fetch) lo = mid + 1; else hi = mid;
         }
         int64_t last = lo - 1;
         if (last < first) last = first;
@@ -455,23 +630,17 @@ struct DecodeWorkspace {
     unsigned *d_len;                  size_t cap_len;
     unsigned *d_first;                size_t cap_first;
     unsigned *d_npkts;                size_t cap_npkts;
-    unsigned *d_trim;                 size_t cap_trim;
-    unsigned *d_keep;                 size_t cap_keep;
     uint8_t  *d_chans;                size_t cap_chans;
     int16_t  *d_gains;                size_t cap_gains;
-    unsigned long long *d_pcm_off;    size_t cap_pcm_off;
-    unsigned long long *d_dst_off;    size_t cap_dst_off;
-    void **d_out_ptr;                 size_t cap_out_ptr;
-    unsigned long long *d_item_frm;   size_t cap_item_frm;
-    unsigned long long *d_chain_f0;   size_t cap_chain_f0;
+    cu_chain_out_desc *d_out_desc;    size_t cap_out_desc;
+    CuopusScratchSlot *d_celt_slots;  size_t cap_celt_slots;
     cu_opus_decoder *d_states;        size_t cap_states;
     float *d_pcm;                     size_t cap_pcm;
-    float *d_cat;                     size_t cap_cat;
-    cu_rs_job *d_rs_jobs;             size_t cap_rs_jobs;
     cu_chain_res *d_res;              size_t cap_res;
     char *d_arena;                    size_t cap_arena;
     char **d_tops;                    size_t cap_tops;
     int *d_ovf;                       size_t cap_ovf;
+    float *d_rs44_taps;               size_t cap_rs44_taps;
 
     /* Pinned host staging buffers */
     uint8_t *h_stage;                 size_t cap_stage;    int stage_pinned;
@@ -523,7 +692,7 @@ static int host_grow_pinned(void **p, size_t *cap, int *is_pinned, size_t need, 
         *is_pinned = 1;
         return 0;
     }
-    cudaGetLastError(); /* clear non-fatal pinned alloc failure and fall back to malloc */
+    cudaGetLastError();
     *p = malloc(need);
     if (!*p) {
         snprintf(err, errsz, "host OOM (%zu)", need);
@@ -540,16 +709,25 @@ static int ensure_taps(DecodeWorkspace *W, cudaStream_t st, char *err, size_t er
     float t16[RS16_TAPS];
     float t24[RS24_TAPS];
     static float t44[RS44_UP][RS44_TAPS];
+    static float t44_T[RS44_TAPS][RS44_UP];
     make_kaiser_lowpass_taps(t16, RS16_TAPS, 1.0 / 3.0, RS16_BETA);
     make_kaiser_lowpass_taps(t24, RS24_TAPS, 0.5 * RS24_ROLLOFF, RS24_BETA);
     make_rs44_taps(t44);
+    for (int r = 0; r < RS44_UP; r++)
+        for (int j = 0; j < RS44_TAPS; j++)
+            t44_T[j][r] = t44[r][j];
+    int rc = gpu_grow(W, (void **)&W->d_rs44_taps, &W->cap_rs44_taps, sizeof(t44_T), err, errsz);
+    if (rc != 0) return rc;
     cudaError_t e;
     e = cudaMemcpyToSymbolAsync(cuopus_rs16_taps, t16, sizeof(t16), 0, cudaMemcpyHostToDevice, st);
     if (e != cudaSuccess) { snprintf(err, errsz, "taps16: %s", cudaGetErrorString(e)); return 2; }
     e = cudaMemcpyToSymbolAsync(cuopus_rs24_taps, t24, sizeof(t24), 0, cudaMemcpyHostToDevice, st);
     if (e != cudaSuccess) { snprintf(err, errsz, "taps24: %s", cudaGetErrorString(e)); return 2; }
-    e = cudaMemcpyToSymbolAsync(cuopus_rs44_taps, t44, sizeof(t44), 0, cudaMemcpyHostToDevice, st);
+    e = cudaMemcpyAsync(W->d_rs44_taps, t44_T, sizeof(t44_T), cudaMemcpyHostToDevice, st);
     if (e != cudaSuccess) { snprintf(err, errsz, "taps44: %s", cudaGetErrorString(e)); return 2; }
+    const float *ptr44 = W->d_rs44_taps;
+    e = cudaMemcpyToSymbolAsync(cuopus_rs44_taps_ptr, &ptr44, sizeof(ptr44), 0, cudaMemcpyHostToDevice, st);
+    if (e != cudaSuccess) { snprintf(err, errsz, "taps44_ptr: %s", cudaGetErrorString(e)); return 2; }
     W->taps_ready = 1;
     return 0;
 }
@@ -624,7 +802,6 @@ EXPORT void *cuopus_tts_plan_create(
     err[0] = 0;
 
     if (nitems <= 0) return NULL;
-    if (seg_s <= 0.0) seg_s = 1.0;
     if (preroll_ms < 0.0) preroll_ms = DEF_PREROLL_MS;
 
     cu_decode_plan_t *P = (cu_decode_plan_t *)calloc(1, sizeof(cu_decode_plan_t));
@@ -648,7 +825,6 @@ EXPORT void *cuopus_tts_plan_create(
         return NULL;
     }
 
-    /* Deduplicate identical buffer pointers (e.g., multiple slices from the same long recording) */
     std::vector<int> canon_of(nitems, -1);
     std::vector<int> unique_indices;
     unique_indices.reserve(nitems);
@@ -669,7 +845,6 @@ EXPORT void *cuopus_tts_plan_create(
         }
     }
 
-    /* Parallel zero-copy OGG demux across unique items */
     int n_uniq = (int)unique_indices.size();
     std::vector<int> dmx_ok(nitems, 0);
     std::vector<char> dmx_errs((size_t)nitems * 256, 0);
@@ -702,7 +877,56 @@ EXPORT void *cuopus_tts_plan_create(
         for (auto &th : pool) th.join();
     }
 
-    /* Build slice chains & validate all items */
+    int soft_clip_plan = (mode == MODE_S16_48K) ? 1 : 0;
+    if (seg_s <= 0.0) {
+        int dev_id = 0, n_sms = 80;
+        if (cudaGetDevice(&dev_id) == cudaSuccess)
+            cudaDeviceGetAttribute(&n_sms, cudaDevAttrMultiProcessorCount, dev_id);
+        std::vector<int64_t> item_req(nitems, 0);
+        int64_t tot_req = 0;
+        uint64_t nc_1s = 0;
+        int all_fast_celt = 1;
+        for (int f = 0; f < nitems; f++) {
+            if (!oggs[f] || !lens[f]) continue;
+            int src = canon_of[f];
+            if (src < 0 || !dmx_ok[src]) continue;
+            const cu_blob *b = &P->dd[src].blob;
+            if (all_fast_celt && b->n_packets > 0) {
+                if (!host_is_fast_celt_pkt(b->data + b->off[0], b->len[0], soft_clip_plan))
+                    all_fast_celt = 0;
+            }
+            int64_t tp = P->dd[src].pcm_samples_48k;
+            if (tp <= 0) continue;
+            int64_t s0 = starts_48k ? (starts_48k[f] < 0 ? 0 : starts_48k[f]) : 0;
+            if (s0 >= tp) continue;
+            int64_t rl = req_lens_48k ? req_lens_48k[f] : -1;
+            int64_t se = (rl < 0 || s0 + rl > tp) ? tp : (s0 + rl);
+            if (se > s0) {
+                item_req[f] = se - s0;
+                tot_req += (se - s0);
+                nc_1s += (uint64_t)((item_req[f] + 48000 - 1) / 48000);
+            }
+        }
+        uint64_t wps = all_fast_celt ? 16ull : 8ull;
+        uint64_t w32 = (uint64_t)(n_sms > 0 ? n_sms : 80) * wps;
+        uint64_t w16 = (uint64_t)(n_sms > 0 ? n_sms : 80) * (wps * 2ull);
+        if (w32 > DEF_MAX_BATCH) w32 = DEF_MAX_BATCH;
+        if (w16 > DEF_MAX_BATCH) w16 = DEF_MAX_BATCH;
+        uint64_t wave_chains = (nc_1s <= w32) ? w32 : w16;
+        seg_s = 1.0;
+        if (tot_req > 0) {
+            for (int f20 = 15; f20 <= 50; f20++) {
+                int64_t stp = (int64_t)f20 * 960;
+                uint64_t nc = 0;
+                for (int f = 0; f < nitems; f++) {
+                    if (item_req[f] > 0) nc += (uint64_t)((item_req[f] + stp - 1) / stp);
+                }
+                if (nc <= wave_chains) { seg_s = (double)f20 * 0.02; break; }
+            }
+        }
+    }
+
+    int need_rs_pad = (mode != MODE_S16_48K && mode != MODE_F32_48K) ? 1 : 0;
     int first_err_rc = 0;
     for (int f = 0; f < nitems; f++) {
         if (out_item_rc) out_item_rc[f] = 0;
@@ -758,7 +982,8 @@ EXPORT void *cuopus_tts_plan_create(
         int64_t s0 = starts_48k ? starts_48k[f] : 0;
         int64_t rl = req_lens_48k ? req_lens_48k[f] : -1;
         char cerr[256] = {0};
-        if (!build_chains_slice(d, s0, rl, seg_s, preroll_ms, &P->cc[f], &P->pkt_lo[f], &P->pkt_hi[f], cerr, sizeof(cerr))) {
+        if (!build_chains_slice(d, s0, rl, seg_s, preroll_ms, need_rs_pad,
+                                &P->cc[f], &P->pkt_lo[f], &P->pkt_hi[f], cerr, sizeof(cerr))) {
             P->item_rc[f] = 1;
             if (out_item_rc) out_item_rc[f] = 1;
             if (!first_err_rc) { first_err_rc = 1; snprintf(err, errsz, "item %d: %s", f, cerr); }
@@ -782,7 +1007,7 @@ EXPORT void *cuopus_tts_plan_create(
 
 static size_t align16(size_t x) { return (x + 15u) & ~(size_t)15u; }
 
-/* Execute a chunk of items [f_begin .. f_end) on the active CUDA device */
+/* Execute all valid items [f_begin .. f_end) in one zero-d_cat pass on the active CUDA device */
 static int execute_item_chunk(
     cu_decode_plan_t *P,
     int f_begin, int f_end,
@@ -801,12 +1026,9 @@ static int execute_item_chunk(
     int soft_clip = (mode == MODE_S16_48K) ? 1 : 0;
     int direct_48k = (mode == MODE_S16_48K || mode == MODE_F32_48K);
 
-    uint64_t tot_bytes = 0, tot_pkts = 0, cat_elems = 0;
+    uint64_t tot_bytes = 0, tot_pkts = 0;
     uint32_t nch_all = 0;
-    int n_valid_items = 0;
-
-    std::vector<uint64_t> item_cat_off(f_end - f_begin, 0);
-    std::vector<uint8_t>  chunk_ok(f_end - f_begin, 0);
+    std::vector<uint8_t> chunk_ok(f_end - f_begin, 0);
 
     for (int f = f_begin; f < f_end; f++) {
         int li = f - f_begin;
@@ -823,8 +1045,6 @@ static int execute_item_chunk(
             return 3;
         }
         chunk_ok[li] = 1;
-        item_cat_off[li] = cat_elems;
-        cat_elems += (uint64_t)P->item_keep48[f] * (uint64_t)P->dd[f].channels;
         if (P->pkt_hi[f] > P->pkt_lo[f]) {
             uint32_t p0 = P->pkt_lo[f], p1 = P->pkt_hi[f] - 1;
             uint64_t b0 = P->dd[f].blob.off[p0];
@@ -833,33 +1053,23 @@ static int execute_item_chunk(
             tot_pkts  += (P->pkt_hi[f] - P->pkt_lo[f]);
         }
         nch_all += P->cc[f].n_chains;
-        if (P->item_outf[f] > 0) n_valid_items++;
     }
 
     if (nch_all == 0) return 0;
 
     uint32_t bn_max = nch_all < max_batch ? nch_all : max_batch;
 
-    /* Pack host staging buffer (pinned when available) */
     size_t sz_data     = align16((size_t)(tot_bytes ? tot_bytes : 16));
     size_t sz_off      = align16(4ull * (size_t)(tot_pkts ? tot_pkts : 1));
     size_t sz_len      = align16(4ull * (size_t)(tot_pkts ? tot_pkts : 1));
     size_t sz_first    = align16(4ull * nch_all);
     size_t sz_npkts    = align16(4ull * nch_all);
-    size_t sz_trim     = align16(4ull * nch_all);
-    size_t sz_keep     = align16(4ull * nch_all);
     size_t sz_chans    = align16(nch_all);
     size_t sz_gains    = align16(2ull * nch_all);
-    size_t sz_out_ptr  = align16(sizeof(void *) * (size_t)nch_all);
-    size_t sz_item_frm = align16(8ull * nch_all);
-    size_t sz_chain_f0 = align16(8ull * nch_all);
-    size_t sz_dst_off  = align16(8ull * nch_all);
-    size_t sz_pcm_off  = align16(8ull * bn_max);
-    size_t sz_rs_jobs  = align16(sizeof(cu_rs_job) * (size_t)(n_valid_items ? n_valid_items : 1));
+    size_t sz_out_desc = align16(sizeof(cu_chain_out_desc) * (size_t)nch_all);
 
-    size_t stage_need = sz_data + sz_off + sz_len + sz_first + sz_npkts + sz_trim + sz_keep
-                      + sz_chans + sz_gains + sz_out_ptr + sz_item_frm + sz_chain_f0
-                      + sz_dst_off + sz_pcm_off + sz_rs_jobs;
+    size_t stage_need = sz_data + sz_off + sz_len + sz_first + sz_npkts
+                      + sz_chans + sz_gains + sz_out_desc;
 
     int rc = 0;
     if ((rc = host_grow_pinned((void **)&W->h_stage, &W->cap_stage, &W->stage_pinned, stage_need, err, errsz)) != 0)
@@ -868,28 +1078,40 @@ static int execute_item_chunk(
     uint8_t *cur_p = W->h_stage;
     auto take = [&](size_t nb) -> void * { void *r = cur_p; cur_p += nb; return r; };
 
-    uint8_t *m_data                 = (uint8_t *)take(sz_data);
-    uint32_t *m_off                 = (uint32_t *)take(sz_off);
-    uint32_t *m_len                 = (uint32_t *)take(sz_len);
-    uint32_t *m_first               = (uint32_t *)take(sz_first);
-    uint32_t *m_npkts               = (uint32_t *)take(sz_npkts);
-    uint32_t *m_trim                = (uint32_t *)take(sz_trim);
-    uint32_t *m_keep                = (uint32_t *)take(sz_keep);
-    uint8_t *m_chans                = (uint8_t *)take(sz_chans);
-    int16_t *m_gains                = (int16_t *)take(sz_gains);
-    void **m_out_ptr                = (void **)take(sz_out_ptr);
-    unsigned long long *m_item_frm  = (unsigned long long *)take(sz_item_frm);
-    unsigned long long *m_chain_f0  = (unsigned long long *)take(sz_chain_f0);
-    unsigned long long *m_dst_off   = (unsigned long long *)take(sz_dst_off);
-    unsigned long long *h_pcm_off   = (unsigned long long *)take(sz_pcm_off);
-    cu_rs_job *h_rs_jobs            = (cu_rs_job *)take(sz_rs_jobs);
+    uint8_t *m_data               = (uint8_t *)take(sz_data);
+    uint32_t *m_off               = (uint32_t *)take(sz_off);
+    uint32_t *m_len               = (uint32_t *)take(sz_len);
+    uint32_t *m_first             = (uint32_t *)take(sz_first);
+    uint32_t *m_npkts             = (uint32_t *)take(sz_npkts);
+    uint8_t *m_chans              = (uint8_t *)take(sz_chans);
+    int16_t *m_gains              = (int16_t *)take(sz_gains);
+    cu_chain_out_desc *m_out_desc = (cu_chain_out_desc *)take(sz_out_desc);
 
     std::vector<int>      m_chain_item(nch_all);
     std::vector<uint64_t> m_cap_frames(nch_all);
 
-    uint64_t d_cur = 0, p_cur = 0, rs_elem_cum = 0;
-    uint32_t ci = 0;
-    int n_rs = 0;
+    /* 2-way TOC partitioning:
+     *   cls == 2: non-DTX pure CELT (any frame size 2.5/5/10/20 ms, code=0..3 -> zero-ALLOC scratch kernel!)
+     *   cls == 0: SILK / Hybrid / PLC / DTX (full libopus fallback kernel) */
+    struct tmp_chain_rec {
+        uint32_t first, npkts, trim, keep;
+        int      item_idx;
+        uint8_t  ch;
+        uint8_t  cls;
+        int16_t  gain;
+        uint64_t cap_frames;
+        void    *out_ptr;
+        uint64_t item_frm;
+        uint64_t item_outf;
+        uint64_t chain_f0;
+        uint64_t rs_m0;
+        uint64_t rs_m1;
+    };
+    std::vector<tmp_chain_rec> tmp_chains;
+    tmp_chains.reserve(nch_all);
+
+    uint64_t d_cur = 0, p_cur = 0;
+    uint32_t n_fast = 0;
 
     for (int f = f_begin; f < f_end; f++) {
         int li = f - f_begin;
@@ -905,7 +1127,6 @@ static int execute_item_chunk(
             m_off[p_cur + (p - plo)] = (uint32_t)(d_cur + (b->off[p] - b0));
             m_len[p_cur + (p - plo)] = b->len[p];
         }
-        uint64_t f_dst = item_cat_off[li];
         uint64_t f_frm0 = 0;
         uint8_t ch = (uint8_t)d->channels;
         int16_t gn = (int16_t)d->output_gain;
@@ -913,158 +1134,153 @@ static int execute_item_chunk(
         uint32_t n_pk = b->n_packets;
         int64_t toc_tot = d->toc_total;
 
-        for (uint32_t i = 0; i < P->cc[f].n_chains; i++, ci++) {
+        for (uint32_t i = 0; i < P->cc[f].n_chains; i++) {
             uint32_t fp = P->cc[f].first[i];
             uint32_t lp = fp + P->cc[f].npkts[i];
             int64_t s_end = (lp < n_pk) ? so[lp] : toc_tot;
             uint64_t sf = (uint64_t)(s_end - so[fp]);
 
-            m_first[ci]      = (fp - plo) + (uint32_t)p_cur;
-            m_npkts[ci]      = P->cc[f].npkts[i];
-            m_trim[ci]       = P->cc[f].trim[i];
-            m_keep[ci]       = P->cc[f].keep[i];
-            m_chain_item[ci] = f;
-            m_chans[ci]      = ch;
-            m_gains[ci]      = gn;
-            m_cap_frames[ci] = sf;
-            m_dst_off[ci]    = f_dst;
-            m_out_ptr[ci]    = out_devs[f];
-            m_item_frm[ci]   = (unsigned long long)P->item_keep48[f];
-            m_chain_f0[ci]   = f_frm0;
-            f_dst  += (uint64_t)P->cc[f].keep[i] * ch;
-            f_frm0 += (uint64_t)P->cc[f].keep[i];
-        }
-        if (!direct_48k && P->item_outf[f] > 0) {
-            uint64_t oe = (uint64_t)P->item_outf[f] * (uint64_t)ch;
-            h_rs_jobs[n_rs].src_elem_off = item_cat_off[li];
-            h_rs_jobs[n_rs].out_ptr      = (float *)out_devs[f];
-            h_rs_jobs[n_rs].in_frames    = P->item_keep48[f];
-            h_rs_jobs[n_rs].out_frames   = P->item_outf[f];
-            h_rs_jobs[n_rs].elem_start   = rs_elem_cum;
-            h_rs_jobs[n_rs].elem_end     = rs_elem_cum + oe;
-            h_rs_jobs[n_rs].ch           = d->channels;
-            h_rs_jobs[n_rs].pad          = 0;
-            rs_elem_cum += oe;
-            n_rs++;
+            uint8_t cls = 2;
+            for (uint32_t p = fp; p < lp; p++) {
+                if (!host_is_fast_celt_pkt(b->data + b->off[p], b->len[p], soft_clip)) {
+                    cls = 0;
+                    break;
+                }
+            }
+            if (cls == 2) n_fast++;
+
+            uint64_t kp = (uint64_t)P->cc[f].keep[i];
+            tmp_chain_rec rec;
+            rec.first      = (fp - plo) + (uint32_t)p_cur;
+            rec.npkts      = P->cc[f].npkts[i];
+            rec.trim       = P->cc[f].trim[i];
+            rec.keep       = P->cc[f].keep[i];
+            rec.item_idx   = f;
+            rec.ch         = ch;
+            rec.cls        = cls;
+            rec.gain       = gn;
+            rec.cap_frames = sf;
+            rec.out_ptr    = out_devs[f];
+            rec.item_frm   = (uint64_t)P->item_keep48[f];
+            rec.item_outf  = (uint64_t)P->item_outf[f];
+            rec.chain_f0   = f_frm0;
+            rec.rs_m0      = direct_48k ? 0ull : (uint64_t)mode_out_frames((int64_t)f_frm0, mode);
+            rec.rs_m1      = direct_48k ? 0ull : (uint64_t)mode_out_frames((int64_t)(f_frm0 + kp), mode);
+            tmp_chains.push_back(rec);
+
+            f_frm0 += kp;
         }
         d_cur += slice_bytes;
         p_cur += (phi - plo);
     }
 
-    uint64_t max_batch_pcm_elems = 0;
-    for (uint32_t i0 = 0; i0 < nch_all; i0 += bn_max) {
-        uint32_t bn = (nch_all - i0) < bn_max ? (nch_all - i0) : bn_max;
-        uint64_t elems = 0;
-        for (uint32_t i = 0; i < bn; i++) {
-            elems += m_cap_frames[i0 + i] * (uint64_t)m_chans[i0 + i];
-        }
-        if (elems > max_batch_pcm_elems) max_batch_pcm_elems = elems;
-    }
+    int dev_id = 0, n_sms = 80;
+    if (cudaGetDevice(&dev_id) == cudaSuccess)
+        cudaDeviceGetAttribute(&n_sms, cudaDevAttrMultiProcessorCount, dev_id);
+    if (n_sms <= 0) n_sms = 80;
 
-    unsigned n_launch_max = ((bn_max * stride + BLOCK_DEC - 1) / BLOCK_DEC) * BLOCK_DEC;
-    unsigned n_slots = n_launch_max / stride + 1;
+    auto pick_stride = [&](uint32_t n_range, unsigned warps_per_sm) -> unsigned {
+        if (stride > 0) return stride;
+        uint32_t bn_r = n_range < bn_max ? n_range : bn_max;
+        if (bn_r <= (uint32_t)n_sms * warps_per_sm)        return 32u;
+        if (bn_r <= (uint32_t)n_sms * (warps_per_sm * 2u)) return 16u;
+        if (bn_r <= (uint32_t)n_sms * (warps_per_sm * 4u)) return 8u;
+        return 4u;
+    };
 
-    if ((rc = gpu_grow(W, (void **)&W->d_data,    &W->cap_data,    tot_bytes, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_off,     &W->cap_off,     4ull * tot_pkts, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_len,     &W->cap_len,     4ull * tot_pkts, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_first,   &W->cap_first,   4ull * nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_npkts,   &W->cap_npkts,   4ull * nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_trim,    &W->cap_trim,    4ull * nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_keep,    &W->cap_keep,    4ull * nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_chans,   &W->cap_chans,   nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_gains,   &W->cap_gains,   2ull * nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_pcm_off, &W->cap_pcm_off, 8ull * bn_max, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_states,  &W->cap_states,  sizeof(cu_opus_decoder) * (size_t)bn_max, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_pcm,     &W->cap_pcm,     sizeof(float) * max_batch_pcm_elems, err, errsz)) != 0) return rc;
-    if (direct_48k) {
-        if ((rc = gpu_grow(W, (void **)&W->d_out_ptr,  &W->cap_out_ptr,  sizeof(void *) * (size_t)nch_all, err, errsz)) != 0) return rc;
-        if ((rc = gpu_grow(W, (void **)&W->d_item_frm, &W->cap_item_frm, 8ull * nch_all, err, errsz)) != 0) return rc;
-        if ((rc = gpu_grow(W, (void **)&W->d_chain_f0, &W->cap_chain_f0, 8ull * nch_all, err, errsz)) != 0) return rc;
-    } else {
-        if ((rc = gpu_grow(W, (void **)&W->d_dst_off,  &W->cap_dst_off,  8ull * nch_all, err, errsz)) != 0) return rc;
-        if ((rc = gpu_grow(W, (void **)&W->d_cat,      &W->cap_cat,      sizeof(float) * cat_elems, err, errsz)) != 0) return rc;
-        if ((rc = gpu_grow(W, (void **)&W->d_rs_jobs,  &W->cap_rs_jobs,  sizeof(cu_rs_job) * (size_t)(n_rs ? n_rs : 1), err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_data,     &W->cap_data,     tot_bytes, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_off,      &W->cap_off,      4ull * tot_pkts, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_len,      &W->cap_len,      4ull * tot_pkts, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_first,    &W->cap_first,    4ull * nch_all, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_npkts,    &W->cap_npkts,    4ull * nch_all, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_chans,    &W->cap_chans,    nch_all, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_gains,    &W->cap_gains,    2ull * nch_all, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_out_desc, &W->cap_out_desc, sizeof(cu_chain_out_desc) * (size_t)nch_all, err, errsz)) != 0) return rc;
+    if ((rc = gpu_grow(W, (void **)&W->d_res,      &W->cap_res,      sizeof(cu_chain_res) * (size_t)nch_all, err, errsz)) != 0) return rc;
+
+    if (n_fast > 0) {
+        uint32_t celt_bn = n_fast < bn_max ? n_fast : bn_max;
+        if ((rc = gpu_grow(W, (void **)&W->d_celt_slots, &W->cap_celt_slots,
+                           sizeof(CuopusScratchSlot) * (size_t)(celt_bn + 2u), err, errsz)) != 0)
+            return rc;
     }
-    if ((rc = gpu_grow(W, (void **)&W->d_res,     &W->cap_res,     sizeof(cu_chain_res) * (size_t)nch_all, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_arena,   &W->cap_arena,   (size_t)n_slots * ARENA_BYTES, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_tops,    &W->cap_tops,    sizeof(char *) * (size_t)n_slots, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_ovf,     &W->cap_ovf,     sizeof(int) * (size_t)n_slots, err, errsz)) != 0) return rc;
+    uint32_t n_silk_hyb = nch_all - n_fast;
+    if (n_silk_hyb > 0) {
+        uint32_t rem_bn = n_silk_hyb < bn_max ? n_silk_hyb : bn_max;
+        unsigned rem_slots = rem_bn + 2u;
+        if ((rc = gpu_grow(W, (void **)&W->d_states, &W->cap_states, sizeof(cu_opus_decoder) * (size_t)rem_bn, err, errsz)) != 0) return rc;
+        if ((rc = gpu_grow(W, (void **)&W->d_pcm,    &W->cap_pcm,    sizeof(float) * (size_t)rem_bn * (size_t)PKT_SCRATCH_FLOATS, err, errsz)) != 0) return rc;
+        if ((rc = gpu_grow(W, (void **)&W->d_arena,  &W->cap_arena,  (size_t)rem_slots * ARENA_BYTES, err, errsz)) != 0) return rc;
+        if ((rc = gpu_grow(W, (void **)&W->d_tops,   &W->cap_tops,   sizeof(char *) * (size_t)rem_slots, err, errsz)) != 0) return rc;
+        if ((rc = gpu_grow(W, (void **)&W->d_ovf,    &W->cap_ovf,    sizeof(int) * (size_t)rem_slots, err, errsz)) != 0) return rc;
+    }
 
     if ((rc = host_grow_pinned((void **)&W->h_res, &W->hcap_res, &W->res_pinned, sizeof(cu_chain_res) * (size_t)nch_all, err, errsz)) != 0)
         return rc;
 
-    if ((rc = ensure_taps(W, st, err, errsz)) != 0) return rc;
+    uint32_t f_pos = 0, s_pos = n_fast;
+    for (uint32_t k = 0; k < nch_all; k++) {
+        const tmp_chain_rec &r = tmp_chains[k];
+        uint32_t ci = (r.cls == 2) ? (f_pos++) : (s_pos++);
+        m_first[ci]      = r.first;
+        m_npkts[ci]      = r.npkts;
+        m_chain_item[ci] = r.item_idx;
+        m_chans[ci]      = r.ch;
+        m_gains[ci]      = r.gain;
+        m_cap_frames[ci] = r.cap_frames;
+        m_out_desc[ci].dst_ptr    = r.out_ptr;
+        m_out_desc[ci].tot_frames = r.item_frm;
+        m_out_desc[ci].out_frames = r.item_outf;
+        m_out_desc[ci].chain_f0   = r.chain_f0;
+        m_out_desc[ci].rs_m0      = r.rs_m0;
+        m_out_desc[ci].rs_m1      = r.rs_m1;
+        m_out_desc[ci].trim       = r.trim;
+        m_out_desc[ci].keep       = r.keep;
+    }
 
-    size_t arena_pt = ARENA_BYTES, stride_sz = (size_t)stride;
+    if (!direct_48k) {
+        if ((rc = ensure_taps(W, st, err, errsz)) != 0) return rc;
+    }
+
 #define CCHK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
     snprintf(err, errsz, "CUDA line %d: %s", __LINE__, cudaGetErrorString(_e)); \
     return 2; } } while (0)
-
-    CCHK(cudaMemcpyToSymbolAsync(cuopus_arena_stride, &stride_sz, sizeof(stride_sz), 0, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyToSymbolAsync(cuopus_arena_base, &W->d_arena, sizeof(W->d_arena), 0, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyToSymbolAsync(cuopus_arena_per_thread, &arena_pt, sizeof(arena_pt), 0, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyToSymbolAsync(cuopus_arena_tops, &W->d_tops, sizeof(W->d_tops), 0, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyToSymbolAsync(cuopus_arena_ovf, &W->d_ovf, sizeof(W->d_ovf), 0, cudaMemcpyHostToDevice, st));
 
     if (tot_bytes > 0) CCHK(cudaMemcpyAsync(W->d_data, m_data, tot_bytes, cudaMemcpyHostToDevice, st));
     if (tot_pkts > 0) {
         CCHK(cudaMemcpyAsync(W->d_off, m_off, 4ull * tot_pkts, cudaMemcpyHostToDevice, st));
         CCHK(cudaMemcpyAsync(W->d_len, m_len, 4ull * tot_pkts, cudaMemcpyHostToDevice, st));
     }
-    CCHK(cudaMemcpyAsync(W->d_first,   m_first,   4ull * nch_all, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyAsync(W->d_npkts,   m_npkts,   4ull * nch_all, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyAsync(W->d_trim,    m_trim,    4ull * nch_all, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyAsync(W->d_keep,    m_keep,    4ull * nch_all, cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyAsync(W->d_chans,   m_chans,   nch_all,        cudaMemcpyHostToDevice, st));
-    CCHK(cudaMemcpyAsync(W->d_gains,   m_gains,   2ull * nch_all, cudaMemcpyHostToDevice, st));
-    if (direct_48k) {
-        CCHK(cudaMemcpyAsync(W->d_out_ptr,  m_out_ptr,  sizeof(void *) * (size_t)nch_all, cudaMemcpyHostToDevice, st));
-        CCHK(cudaMemcpyAsync(W->d_item_frm, m_item_frm, 8ull * nch_all, cudaMemcpyHostToDevice, st));
-        CCHK(cudaMemcpyAsync(W->d_chain_f0, m_chain_f0, 8ull * nch_all, cudaMemcpyHostToDevice, st));
-    } else {
-        CCHK(cudaMemcpyAsync(W->d_dst_off,  m_dst_off,  8ull * nch_all, cudaMemcpyHostToDevice, st));
-        if (n_rs > 0) {
-            CCHK(cudaMemcpyAsync(W->d_rs_jobs, h_rs_jobs, sizeof(cu_rs_job) * (size_t)n_rs, cudaMemcpyHostToDevice, st));
-        }
-    }
+    CCHK(cudaMemcpyAsync(W->d_first,    m_first,    4ull * nch_all, cudaMemcpyHostToDevice, st));
+    CCHK(cudaMemcpyAsync(W->d_npkts,    m_npkts,    4ull * nch_all, cudaMemcpyHostToDevice, st));
+    CCHK(cudaMemcpyAsync(W->d_chans,    m_chans,    nch_all,        cudaMemcpyHostToDevice, st));
+    CCHK(cudaMemcpyAsync(W->d_gains,    m_gains,    2ull * nch_all, cudaMemcpyHostToDevice, st));
+    CCHK(cudaMemcpyAsync(W->d_out_desc, m_out_desc, sizeof(cu_chain_out_desc) * (size_t)nch_all, cudaMemcpyHostToDevice, st));
 
-    for (uint32_t i0 = 0; i0 < nch_all; i0 += bn_max) {
-        uint32_t bn = (nch_all - i0) < bn_max ? (nch_all - i0) : bn_max;
-        uint64_t cur = 0;
-        for (uint32_t i = 0; i < bn; i++) {
-            h_pcm_off[i] = cur;
-            cur += m_cap_frames[i0 + i] * (uint64_t)m_chans[i0 + i];
-        }
-        CCHK(cudaMemcpyAsync(W->d_pcm_off, h_pcm_off, 8ull * bn, cudaMemcpyHostToDevice, st));
-
-        unsigned n_launch = ((bn * stride + BLOCK_DEC - 1) / BLOCK_DEC) * BLOCK_DEC;
-        cuopus_tts_decode_kernel<<<n_launch / BLOCK_DEC, BLOCK_DEC, 0, st>>>(
-            W->d_data, W->d_off, W->d_len, W->d_first, W->d_npkts, W->d_chans, W->d_gains,
-            soft_clip, (int)i0, (int)bn, W->d_states, W->d_pcm, W->d_pcm_off, W->d_res);
-        CCHK(cudaGetLastError());
-
-        if (direct_48k) {
-            cuopus_tts_emit_direct_48k_kernel<<<bn, 256, 0, st>>>(
-                W->d_pcm, W->d_pcm_off, W->d_trim, W->d_keep, W->d_chans,
-                W->d_out_ptr, W->d_item_frm, W->d_chain_f0, mode, (int)i0, (int)bn);
-            CCHK(cudaGetLastError());
-        } else {
-            cuopus_tts_compact_kernel<<<bn, 256, 0, st>>>(
-                W->d_pcm, W->d_pcm_off, W->d_trim, W->d_keep, W->d_chans, W->d_dst_off,
-                W->d_cat, (int)i0, (int)bn);
+    if (n_fast > 0) {
+        unsigned eff_st = pick_stride(n_fast, 16u);
+        for (uint32_t i0 = 0; i0 < n_fast; i0 += bn_max) {
+            uint32_t bn = (n_fast - i0) < bn_max ? (n_fast - i0) : bn_max;
+            unsigned n_launch = ((bn * eff_st + BLOCK_DEC - 1) / BLOCK_DEC) * BLOCK_DEC;
+            cuopus_scratch_celt_kernel<<<n_launch / BLOCK_DEC, BLOCK_DEC, 0, st>>>(
+                W->d_data, W->d_off, W->d_len, W->d_first, W->d_npkts, W->d_chans, W->d_gains,
+                soft_clip, mode, (int)i0, (int)bn, eff_st, W->d_celt_slots, W->d_out_desc, W->d_res);
             CCHK(cudaGetLastError());
         }
-
-        if (i0 + bn_max < nch_all) {
-            if ((rc = sync_stream_blocking(st, err, errsz)) != 0) return rc;
-        }
     }
-
-    if (!direct_48k && n_rs > 0 && rs_elem_cum > 0) {
-        unsigned grid = (unsigned)((rs_elem_cum + 255) / 256);
-        cuopus_tts_resample_batch_planar_kernel<<<grid, 256, 0, st>>>(
-            W->d_cat, W->d_rs_jobs, n_rs, rs_elem_cum, mode);
-        CCHK(cudaGetLastError());
+    if (n_silk_hyb > 0) {
+        unsigned eff_st = pick_stride(n_silk_hyb, 8u);
+        CuopusArenaCfg acfg = cuopus_make_arena_cfg(W->d_arena, W->d_tops, W->d_ovf, ARENA_BYTES, eff_st);
+        CCHK(cudaMemcpyToSymbolAsync(cuopus_arena_cfg, &acfg, sizeof(acfg), 0, cudaMemcpyHostToDevice, st));
+        for (uint32_t i0 = n_fast; i0 < nch_all; i0 += bn_max) {
+            uint32_t bn = (nch_all - i0) < bn_max ? (nch_all - i0) : bn_max;
+            unsigned n_launch = ((bn * eff_st + BLOCK_DEC - 1) / BLOCK_DEC) * BLOCK_DEC;
+            cuopus_tts_decode_kernel<<<n_launch / BLOCK_DEC, BLOCK_DEC, 0, st>>>(
+                W->d_data, W->d_off, W->d_len, W->d_first, W->d_npkts, W->d_chans, W->d_gains,
+                soft_clip, mode, (int)i0, (int)bn, W->d_states,
+                W->d_pcm, W->d_out_desc, W->d_res);
+            CCHK(cudaGetLastError());
+        }
     }
 
     CCHK(cudaMemcpyAsync(W->h_res, W->d_res, sizeof(cu_chain_res) * (size_t)nch_all,
@@ -1125,7 +1341,6 @@ EXPORT int cuopus_tts_plan_execute(
     if (!plan_ptr) return 0;
 
     cu_decode_plan_t *P = (cu_decode_plan_t *)plan_ptr;
-    if (stride == 0) stride = DEF_STRIDE;
     if (max_batch == 0) max_batch = DEF_MAX_BATCH;
 
     int dev = get_cur_dev(err, errsz);
@@ -1139,32 +1354,10 @@ EXPORT int cuopus_tts_plan_execute(
         if (out_channels) out_channels[f] = P->item_ok[f] ? P->dd[f].channels : 0;
     }
 
-    int direct_48k = (P->mode == MODE_S16_48K || P->mode == MODE_F32_48K);
-    if (direct_48k) {
-        /* 48 kHz modes write directly to out_devs with 0 MiB d_cat, so execute in 1 pass */
-        return execute_item_chunk(
-            P, 0, P->nitems, out_devs, out_cap_elems, out_frames, out_item_rc,
-            stride, max_batch, W, st, err, errsz);
-    }
-
-    /* Resampled modes (44.1k, 24k, 16k): group items so each chunk's d_cat <= max_batch chains */
-    int f0 = 0;
-    while (f0 < P->nitems) {
-        uint64_t acc_chains = 0;
-        int f1 = f0;
-        while (f1 < P->nitems) {
-            uint32_t c_i = P->item_ok[f1] ? P->cc[f1].n_chains : 0;
-            if (f1 > f0 && acc_chains + c_i > max_batch) break;
-            acc_chains += c_i;
-            f1++;
-        }
-        int rc = execute_item_chunk(
-            P, f0, f1, out_devs, out_cap_elems, out_frames, out_item_rc,
-            stride, max_batch, W, st, err, errsz);
-        if (rc != 0) return rc;
-        f0 = f1;
-    }
-    return 0;
+    /* ALL sample rates (48k, 44.1k, 24k, 16k) now stream directly into out_devs with 0 B d_cat! */
+    return execute_item_chunk(
+        P, 0, P->nitems, out_devs, out_cap_elems, out_frames, out_item_rc,
+        stride, max_batch, W, st, err, errsz);
 }
 
 /* ======================== Backward-Compatible C Exports ======================== */
@@ -1281,17 +1474,10 @@ EXPORT int cuopus_tts_warmup(char *errbuf, size_t errcap)
     int dev = get_cur_dev(err, errsz);
     if (dev < 0) return 2;
     DecodeWorkspace *W = &W_devs[dev];
-    int rc = 0;
-    if ((rc = gpu_grow(W, (void **)&W->d_arena, &W->cap_arena, 4ull * ARENA_BYTES, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_tops,  &W->cap_tops,  sizeof(char *) * 4, err, errsz)) != 0) return rc;
-    if ((rc = gpu_grow(W, (void **)&W->d_ovf,   &W->cap_ovf,   sizeof(int) * 4, err, errsz)) != 0) return rc;
-    size_t apt = ARENA_BYTES, stride_sz = DEF_STRIDE;
-    cudaMemcpyToSymbol(cuopus_arena_stride, &stride_sz, sizeof(stride_sz));
-    cudaMemcpyToSymbol(cuopus_arena_base, &W->d_arena, sizeof(W->d_arena));
-    cudaMemcpyToSymbol(cuopus_arena_per_thread, &apt, sizeof(apt));
-    cudaMemcpyToSymbol(cuopus_arena_tops, &W->d_tops, sizeof(W->d_tops));
-    cudaMemcpyToSymbol(cuopus_arena_ovf, &W->d_ovf, sizeof(W->d_ovf));
-    cuopus_tts_decode_kernel<<<1, BLOCK_DEC>>>(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, NULL, NULL);
+    /* Warm up zero-stack-frame scratch CELT kernel so pure-CELT processes keep
+     * cudaLimitStackSize at hardware default (~1.0 KiB/thread instead of ~3.8 KiB/thread!) */
+    cuopus_scratch_celt_kernel<<<1, BLOCK_DEC>>>(
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, DEF_STRIDE, NULL, NULL, NULL);
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { snprintf(err, errsz, "warmup: %s", cudaGetErrorString(e)); return 2; }
     return ensure_taps(W, (cudaStream_t)0, err, errsz);
@@ -1317,11 +1503,10 @@ static void release_one_decode_ws(int d)
 #define FD(p, c) do { if (W->p) { cudaFree(W->p); W->p = NULL; } W->c = 0; } while (0)
     FD(d_data, cap_data); FD(d_off, cap_off); FD(d_len, cap_len);
     FD(d_first, cap_first); FD(d_npkts, cap_npkts);
-    FD(d_trim, cap_trim); FD(d_keep, cap_keep); FD(d_chans, cap_chans); FD(d_gains, cap_gains);
-    FD(d_pcm_off, cap_pcm_off); FD(d_dst_off, cap_dst_off);
-    FD(d_out_ptr, cap_out_ptr); FD(d_item_frm, cap_item_frm); FD(d_chain_f0, cap_chain_f0);
-    FD(d_states, cap_states); FD(d_pcm, cap_pcm); FD(d_cat, cap_cat); FD(d_rs_jobs, cap_rs_jobs);
-    FD(d_res, cap_res); FD(d_arena, cap_arena); FD(d_tops, cap_tops); FD(d_ovf, cap_ovf);
+    FD(d_chans, cap_chans); FD(d_gains, cap_gains); FD(d_out_desc, cap_out_desc);
+    FD(d_celt_slots, cap_celt_slots);
+    FD(d_states, cap_states); FD(d_pcm, cap_pcm);
+    FD(d_res, cap_res); FD(d_arena, cap_arena); FD(d_tops, cap_tops); FD(d_ovf, cap_ovf); FD(d_rs44_taps, cap_rs44_taps);
 #undef FD
     if (W->h_stage) {
         if (W->stage_pinned) cudaFreeHost(W->h_stage); else free(W->h_stage);
