@@ -54,6 +54,22 @@ Unlike video (`NVDEC` / `NVENC`) or images (`nvJPEG`), NVIDIA GPUs have no dedic
 
 ---
 
+## Reference GPU Benchmarks
+
+> *Reference measurements on Windows 11 (idle) with NVIDIA GeForce RTX 4070 Ti SUPER (66 SMs, `250 W` power limit, PCIe Gen4 x16) and NVIDIA GeForce RTX 3090 (82 SMs, `290 W` power limit, PCIe Gen4 x4). All kernels use standard `FP32`/`INT32` arithmetic only (no `FP16`/Tensor Core ops). Actual throughput varies with GPU power/clock settings and host configuration.*
+
+| Workload | CPU Baseline | `gpu-opus` (GPU) | Speedup / Notes |
+|---|---|---|---|
+| **10.0 min stereo** (256k) -> `48k` / `44.1k` `f32` | ~`1,360 ms` + resample (`soundfile` 1T) | **`83.1 / 86.3 ms`** (4070 TiS) / **`108.2 / 111.5 ms`** (3090) | **5,380–7,221x realtime**, `ws = 62.8–74.3 MiB` |
+| **64 x 15 s (16 min) stereo** -> `48 kHz` `f32` | `384 ms` (`soundfile` 8T, ~6.6 cores) | **`108.7 ms`** (4070 TiS) / **`141.0 ms`** (3090) | **6,807–8,830x realtime**, `ws = 73.5–84.4 MiB` |
+| **64 x 15 s (16 min) stereo** -> `44.1k / 24k / 16k` `f32` | `384 ms` + resample (~6.6+ cores) | **`113.5 / 112.1 / 110.4 ms`** (4070 TiS) / **`146.1 / 144.1 / 142.3 ms`** (3090) | **6,570–8,693x realtime**, `ws = 73.5–84.5 MiB` (`d_cat = 0 B`) |
+| **9,590 files (16.9 h) mixed corpus scan** (`48 kHz`) | Fails on 163/9,590 in `soundfile` | **`30.6 s`** on RTX 3090 (0.21 core) | **0 failures**, exact sample match w/ `ffmpeg` |
+| **Encode 64 x 15 s (16 min) stereo** -> `256 kbps` (`c=10 / c=5`) | `1,130 ms` (`ffmpeg` x8) / `880 ms` (`full_cpu` 8T) | **`154.6 / 149.5 ms`** (4070 TiS) / **`209.4 / 204.4 ms`** (3090) | **4,585–6,420x realtime**, ~1.0 CPU core (GPU OGG mux) |
+| **Encode 64 x 15 s (16 min) stereo** -> `64 kbps` (`c=5`) | `880 ms` (`full_cpu` 8T) | **`91.1 ms`** (4070 TiS) / **`117.3 ms`** (3090) | **8,188–10,535x realtime**, ~1.0 CPU core |
+| **CPU NumPy (366 MiB) -> `.opus` bytes** (`256k c=10`) | `880 ms` (`full_cpu` 8T, 7.7 cores) | **`192.5 ms`** (4070 TiS Gen4x16) / **`277.4 ms`** (3090 Gen4x4) | **3,461–4,986x realtime** (Pinned H2D + GPU encode + GPU OGG mux) |
+
+---
+
 ## When to Use GPU vs CPU / SSD Cache (Scope & Limitations)
 
 Opus packets are sequentially range-coded every 20 ms. `gpu-opus` achieves GPU parallelism by splitting audio into **1-second independent chains** (each warmed up by a short preroll so decoder/encoder states converge) and running hundreds to thousands of chains concurrently across CUDA threads:
